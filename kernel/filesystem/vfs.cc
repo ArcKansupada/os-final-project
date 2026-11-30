@@ -69,6 +69,7 @@ sync<Location> lookup_child(const Location &at, const char *name) {
       auto top = mounted(name);
       if (top != nullptr) co_return Location{{}, top};
     }
+    auto directory = co_await at.node->dir_lock;
     auto entry = co_await at.node->find_entry_inode(name);
     if (entry == nullptr) co_return Location{};
     auto child = co_await impl::fs->get_node(entry->inode);
@@ -84,6 +85,61 @@ sync<int64_t> read_link(const Location &at, char *buf, uint64_t size) {
   co_await at.node->get_symbol(buf);
   co_return n;
 }
+
+struct Dirent64 {
+  uint64_t ino;
+  int64_t next;
+  uint16_t length;
+  uint8_t type;
+  char name[NAME_MAX + 6];
+};
+
+static_assert(offsetof(Dirent64, name) == 19 && sizeof(Dirent64) == 280);
+
+struct DirectoryOutput {
+  char *buf;
+  uint64_t size;
+  uint64_t written = 0;
+  int64_t error = 0;
+
+  bool add(uint64_t ino, uint64_t next, uint8_t type, const char *name, uint64_t length) {
+    uint64_t record_size = (offsetof(Dirent64, name) + length + 1 + 7) & ~uint64_t{7};
+    if (record_size > size - written) {
+      error = Syscall::EINVAL;
+      return false;
+    }
+    Dirent64 record{};
+    record.ino = ino;
+    record.next = next;
+    record.length = record_size;
+    record.type = type;
+    memcpy(record.name, name, length);
+    if (!Syscall::copy_to_user(buf + written, &record, record_size)) {
+      error = Syscall::EFAULT;
+      return false;
+    }
+    written += record_size;
+    return true;
+  }
+
+  int64_t result() const {
+    if (written != 0) return written;
+    return error;
+  }
+};
+
+class PathFile : public impl::OpenFile {
+  Location location;
+  uint32_t flags;
+
+public:
+  PathFile(const Location &at, uint32_t flags) : OpenFile(false, false), location(at), flags(flags) {}
+
+  uint32_t get_fl() const override { return flags; }
+  StrongRef<Node> node() override { return location.node; }
+  StrongRef<PseudoNode> pseudo() override { return location.pseudo; }
+  sync<int64_t> stat(impl::FileStat &out) override { co_return co_await vfs::stat(location, out); }
+};
 
 struct PathBuffers {
   char *path = new char[PATH_MAX + 1];
@@ -185,6 +241,8 @@ PseudoNode::PseudoNode(uint32_t mode, const char *name)
     : mode(mode), ino(__atomic_fetch_add(&next_ino, 1, __ATOMIC_RELAXED)), name(name) {}
 
 sync<StrongRef<PseudoNode>> PseudoNode::lookup(const char *) { co_return StrongRef<PseudoNode>{}; }
+
+StrongRef<PseudoNode> PseudoNode::at(uint64_t) { return {}; }
 
 sync<int64_t> PseudoNode::open(bool, bool, uint32_t, StrongRef<impl::OpenFile> &) { co_return Syscall::ENXIO; }
 
@@ -299,6 +357,23 @@ sync<int64_t> DeviceFile::stat(impl::FileStat &out) {
 
 sync<int64_t> PseudoDirFile::read(char *, uint64_t) { co_return Syscall::EISDIR; }
 
+sync<int64_t> PseudoDirFile::seek(int64_t offset, uint64_t whence) {
+  auto proof = co_await cursor;
+  if (whence == Syscall::SEEK_CUR) {
+    if (__builtin_add_overflow(int64_t(proof.data()), offset, &offset)) co_return Syscall::EOVERFLOW;
+  } else if (whence != Syscall::SEEK_SET) {
+    co_return Syscall::EINVAL;
+  }
+  if (offset < 0) co_return Syscall::EINVAL;
+  proof.data() = offset;
+  co_return offset;
+}
+
+sync<int64_t> PseudoDirFile::getdents(char *buf, uint64_t len) {
+  auto proof = co_await cursor;
+  co_return co_await vfs::getdents(Location{{}, dir}, proof.data(), buf, len);
+}
+
 sync<int64_t> PseudoDirFile::stat(impl::FileStat &out) { co_return co_await dir->stat(out); }
 
 Location root() { return Location{impl::fs->root, {}}; }
@@ -382,6 +457,11 @@ sync<int64_t> open(const Location &at, uint64_t flags, StrongRef<impl::OpenFile>
   bool dir = co_await is_dir(at);
 
   if ((flags & Syscall::O_DIRECTORY) && !dir) co_return Syscall::ENOTDIR;
+  if (flags & Syscall::O_PATH) {
+    out = StrongRef<impl::OpenFile>{new PathFile(at, flags &
+      (Syscall::O_PATH | Syscall::O_NOFOLLOW | Syscall::O_DIRECTORY))};
+    co_return 0;
+  }
   if (dir && wr) co_return Syscall::EISDIR;
 
   if (at.node != nullptr) {
@@ -394,6 +474,106 @@ sync<int64_t> open(const Location &at, uint64_t flags, StrongRef<impl::OpenFile>
     co_return 0;
   }
   co_return co_await at.pseudo->open(rd, wr, status, out);
+}
+
+sync<int64_t> stat(const Location &at, impl::FileStat &out) {
+  if (at.pseudo != nullptr) co_return co_await at.pseudo->stat(out);
+  if (at.node == nullptr) co_return Syscall::ENOENT;
+  auto proof = co_await at.node->inode.readonly();
+  const Ext2Inode &inode = proof.data();
+  out = impl::FileStat{};
+  out.dev = 1;
+  out.ino = at.node->number;
+  out.nlink = inode.links_count;
+  out.mode = inode.mode;
+  out.uid = inode.uid;
+  out.gid = inode.gid;
+  out.size = inode.size_low;
+  out.blksize = at.node->block_size;
+  out.blocks = inode.sectors;
+  out.atime = inode.atime;
+  out.mtime = inode.mtime;
+  out.ctime = inode.ctime;
+  co_return 0;
+}
+
+sync<int64_t> readlink(const Location &at, char *buf, uint64_t size) {
+  if (!co_await is_symlink(at)) co_return Syscall::EINVAL;
+  co_return co_await read_link(at, buf, size);
+}
+
+sync<int64_t> getdents(const Location &at, uint64_t &cursor, char *buf, uint64_t size) {
+  if (!co_await is_dir(at)) co_return Syscall::ENOTDIR;
+  DirectoryOutput output{buf, size};
+  if (at.pseudo != nullptr) {
+    if (cursor == 0) {
+      if (!output.add(at.pseudo->ino, 1, Syscall::S_IFDIR >> 12, ".", 1)) co_return output.result();
+      cursor++;
+    }
+    if (cursor == 1) {
+      auto parent = co_await parent_of(at);
+      uint64_t ino;
+      if (parent.pseudo != nullptr) ino = parent.pseudo->ino;
+      else ino = parent.node->number;
+      if (!output.add(ino, 2, Syscall::S_IFDIR >> 12, "..", 2)) co_return output.result();
+      cursor++;
+    }
+    while (true) {
+      auto child = at.pseudo->at(cursor - 2);
+      if (child == nullptr) break;
+      if (!output.add(child->ino, cursor + 1, child->mode >> 12, child->name, length(child->name))) break;
+      cursor++;
+    }
+    co_return output.result();
+  }
+
+  auto directory = co_await at.node->dir_lock;
+  bool root_directory = is_root(at.node);
+  uint64_t disk_size = co_await at.node->size_in_bytes();
+  if (cursor < disk_size) {
+    bool has_file_type = co_await at.node->ext2->directory_types();
+    constexpr uint8_t disk_types[] = {0, 8, 4, 2, 6, 1, 12, 10};
+    co_await at.node->entry_it([&](DirectoryEntryHeader *entry, uint32_t offset) {
+      uint64_t next = uint64_t(offset) + entry->size;
+      if (entry->inode != 0) {
+        const char *name = (const char *)(entry + 1);
+        uint64_t ino = entry->inode;
+        uint8_t type = 0;
+        if (has_file_type && entry->type_or_name_length_high < sizeof(disk_types)) {
+          type = disk_types[entry->type_or_name_length_high];
+        }
+        if (root_directory) {
+          char terminated[NAME_MAX + 1]{};
+          memcpy(terminated, name, entry->name_length_low);
+          if (auto top = mounted(terminated); top != nullptr) {
+            ino = top->ino;
+            type = top->mode >> 12;
+          }
+        }
+        if (!output.add(ino, next, type, name, entry->name_length_low)) return true;
+      }
+      cursor = next;
+      return false;
+    }, cursor);
+    if (output.error != 0) co_return output.result();
+    cursor = disk_size;
+  }
+  if (root_directory) {
+    while (cursor - disk_size < MAX_MOUNTS) {
+      StrongRef<PseudoNode> top;
+      {
+        LockGuard lock{mount_lock};
+        uint64_t index = cursor - disk_size;
+        if (index >= uint64_t(mount_count)) break;
+        top = mounts[index];
+      }
+      if (co_await at.node->find_entry_inode(top->name) == nullptr) {
+        if (!output.add(top->ino, cursor + 1, top->mode >> 12, top->name, length(top->name))) break;
+      }
+      cursor++;
+    }
+  }
+  co_return output.result();
 }
 
 sync<int64_t> path_of(const Location &at, char *buf, uint64_t size) {

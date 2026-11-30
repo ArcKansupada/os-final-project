@@ -10,6 +10,10 @@ sync<uint32_t> provision_block(Node *node, uint32_t targetBlock, uint32_t &added
 sync<uint32_t> Node::get_block(const Ext2Inode& readonly, Mutex<Ext2Inode>::Proof& write, uint32_t number, bool force) {
   uint32_t added_sectors = 0;
   uint32_t offset = 0;
+  uint32_t Ext2Inode::*new_root = nullptr;
+  struct Branch { uint32_t block; uint32_t pointer_offset; };
+  Branch new_branches[2];
+  uint32_t branch_count = 0;
   if (number < 12) // direct
   {
     offset = readonly.direct_block[number];
@@ -21,6 +25,7 @@ sync<uint32_t> Node::get_block(const Ext2Inode& readonly, Mutex<Ext2Inode>::Proo
     if (readonly.singly_indirect_block == 0) {
       if (!force) co_return 0; // sparse file
       if (!(write.data().singly_indirect_block = co_await provision_block(this, readonly.direct_block[11], added_sectors))) goto finish;
+      new_root = &Ext2Inode::singly_indirect_block;
     }
     co_await device->read(readonly.singly_indirect_block*block_size + number*sizeof(uint32_t), offset);
     if (offset == 0 && force) {
@@ -33,12 +38,15 @@ sync<uint32_t> Node::get_block(const Ext2Inode& readonly, Mutex<Ext2Inode>::Proo
     if (readonly.doubly_indirect_block == 0) {
       if (!force) co_return 0; // sparse file
       if (!(write.data().doubly_indirect_block = co_await provision_block(this, readonly.singly_indirect_block, added_sectors))) goto finish;
+      new_root = &Ext2Inode::doubly_indirect_block;
     }
     co_await device->read(readonly.doubly_indirect_block*block_size + number/ptrPerBlock*sizeof(uint32_t), indirect);
     if (indirect == 0) {
       if (!force) co_return 0; // sparse file
       if (!(indirect = co_await provision_block(this, readonly.doubly_indirect_block, added_sectors))) goto finish;
-      co_await device->write(readonly.doubly_indirect_block*block_size + number/ptrPerBlock*sizeof(uint32_t), indirect);
+      uint32_t pointer_offset = readonly.doubly_indirect_block * block_size + number / ptrPerBlock * sizeof(uint32_t);
+      new_branches[branch_count++] = {indirect, pointer_offset};
+      co_await device->write(pointer_offset, indirect);
     }
     co_await device->read(indirect*block_size + (number%ptrPerBlock)*sizeof(uint32_t), offset);
     if (offset == 0 && force) {
@@ -51,18 +59,23 @@ sync<uint32_t> Node::get_block(const Ext2Inode& readonly, Mutex<Ext2Inode>::Proo
     if (readonly.triply_indirect_block == 0) {
       if (!force) co_return 0; // sparse file
       if (!(write.data().triply_indirect_block = co_await provision_block(this, readonly.doubly_indirect_block, added_sectors))) goto finish;
+      new_root = &Ext2Inode::triply_indirect_block;
     }
     co_await device->read(readonly.triply_indirect_block*block_size + number/ptrPerBlockSq*sizeof(uint32_t), indirect);
     if (indirect == 0) {
       if (!force) co_return 0; // sparse file
       if (!(indirect = co_await provision_block(this, readonly.triply_indirect_block, added_sectors))) goto finish;
-      co_await device->write(readonly.triply_indirect_block*block_size + number/ptrPerBlockSq*sizeof(uint32_t), indirect);
+      uint32_t pointer_offset = readonly.triply_indirect_block * block_size + number / ptrPerBlockSq * sizeof(uint32_t);
+      new_branches[branch_count++] = {indirect, pointer_offset};
+      co_await device->write(pointer_offset, indirect);
     }
     co_await device->read(indirect*block_size + (number%ptrPerBlockSq)/ptrPerBlock*sizeof(uint32_t), indirect);
     if (indirect == 0) {
       if (!force) co_return 0; // sparse file
       if (!(indirect = co_await provision_block(this, readonly.triply_indirect_block, added_sectors))) goto finish;
-      co_await device->write(indirect*block_size + (number%ptrPerBlockSq)/ptrPerBlock*sizeof(uint32_t), indirect);
+      uint32_t pointer_offset = indirect * block_size + (number % ptrPerBlockSq) / ptrPerBlock * sizeof(uint32_t);
+      new_branches[branch_count++] = {indirect, pointer_offset};
+      co_await device->write(pointer_offset, indirect);
     }
     co_await device->read(indirect*block_size + (number%ptrPerBlock)*sizeof(uint32_t), offset);
     if (offset == 0 && force) {
@@ -72,6 +85,21 @@ sync<uint32_t> Node::get_block(const Ext2Inode& readonly, Mutex<Ext2Inode>::Proo
   }
 
 finish:
+  if (offset == 0 && added_sectors > 0) {
+    Ext2::BlockFree *to_free = nullptr;
+    uint32_t zero = 0;
+    while (branch_count > 0) {
+      const auto &branch = new_branches[--branch_count];
+      co_await device->write(branch.pointer_offset, zero);
+      to_free = new Ext2::BlockFree{to_free, branch.block};
+    }
+    if (new_root != nullptr) {
+      to_free = new Ext2::BlockFree{to_free, write.data().*new_root};
+      write.data().*new_root = 0;
+    }
+    co_await ext2->free_blocks(to_free, added_sectors);
+    co_return 0;
+  }
   if (added_sectors > 0) {
     write.data().sectors += added_sectors * block_size / 512;
     co_await device->write(inode_offset, write.data());
@@ -99,11 +127,16 @@ sync<void> Node::truncate(uint32_t length) {
   auto &data = proof.data();
 
   uint32_t size = data.size_low;
-  if (length >= size) co_return;
+  if (length == size) co_return;
   data.size_low = length;
+  data.mtime = data.ctime = Sys::unix_time();
+  if (length > size) {
+    co_await device->write(inode_offset, data);
+    co_return;
+  }
 
-  uint32_t start_free = (length+block_size-1)/block_size;
-  uint32_t end_free = (size+block_size-1)/block_size + 1; // just make it excl
+  uint32_t start_free = (uint64_t(length) + block_size - 1) / block_size;
+  uint32_t end_free = (uint64_t(size) + block_size - 1) / block_size + 1; // just make it excl
 
   if (start_free != 0) {
     uint32_t to_zero = (block_size - (length % block_size)) % block_size;

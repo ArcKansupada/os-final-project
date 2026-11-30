@@ -67,6 +67,7 @@ sync<int64_t> OpenFile::write_user(const char *ubuf, uint64_t len) {
 sync<int64_t> OpenFile::seek(int64_t, uint64_t) { co_return Syscall::ESPIPE; }
 sync<int64_t> OpenFile::pread(char *, uint64_t, uint64_t) { co_return Syscall::ESPIPE; }
 sync<int64_t> OpenFile::pwrite(const char *, uint64_t, uint64_t) { co_return Syscall::ESPIPE; }
+sync<int64_t> OpenFile::getdents(char *, uint64_t) { co_return Syscall::ENOTDIR; }
 sync<int64_t> OpenFile::ioctl(uint64_t, uint64_t) { co_return Syscall::ENOTTY; }
 sync<int64_t> OpenFile::mmap(void *, uint64_t, int, int, uint64_t) { co_return Syscall::ENODEV; }
 

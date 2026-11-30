@@ -109,5 +109,15 @@ public:
         }
         return std::nullopt;
     }
+
+    template <typename Visitor>
+    void for_each(Visitor visit) const
+    {
+        for (uint64_t i = 0; i < buckets; i++) {
+            for (const Chain *entry = table[i]; entry != nullptr; entry = entry->next) {
+                visit(entry->key, entry->item);
+            }
+        }
+    }
 };
 }

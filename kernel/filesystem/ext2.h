@@ -149,6 +149,7 @@ public:
   uint32_t orphan_pages = 0; // cached pages with no PTE references (under mapped_blocks)
   Mutex<Ext2Inode> inode;
   BlockingLock dir_lock{};
+  BlockingLock write_lock{};
   StrongRef<BlockIO> device;
   Ext2 *ext2;
 
@@ -283,6 +284,7 @@ public:
     auto proof = co_await mapped_blocks;
     uint32_t count = std::min(n, block_size - offset % block_size);
     if (auto cached = proof.data().get(offset / FRAME_SIZE * FRAME_SIZE); cached.has_value()) {
+      if (!co_await get_block(offset / block_size, true)) co_return Syscall::ENOSPC;
       (*cached)->dirty = true;
       // Touch only the requested bytes: block-sized RMW loses concurrent mapped stores.
       memcpy((char*)(Sys::hhdm_offset + (*cached)->ppn.ppn() * FRAME_SIZE) + offset % FRAME_SIZE, buffer, count);
@@ -324,12 +326,7 @@ public:
       memcpy(buffer, (co_await inode.readonly()).data().direct_block, size);
     } else
     {
-      char *block = new char[block_size];
-
-      co_await read_block(0, block);
-      memcpy(buffer, block, size);
-
-      delete[] block;
+      co_await read_all(0, size, buffer);
     }
 
     // buffer[size] = '\x00';
@@ -339,15 +336,16 @@ public:
   sync<uint32_t> n_links() { co_return (co_await inode.readonly()).data().links_count; }
 
   template <typename T> // callback needs to be a lambda (DirectoryEntryHeader*, uint32_t) -> bool
-  sync<StrongRef<DirectoryEntryHeader>> entry_it(T callback)
+  sync<StrongRef<DirectoryEntryHeader>> entry_it(T callback, uint32_t from = 0)
   {
     uint32_t size = co_await size_in_bytes();
-    uint32_t offset = 0;
-
+    if (from >= size) co_return StrongRef<DirectoryEntryHeader>{};
     char *block = new char[block_size];
 
-    uint32_t lbn = -1;
-    uint16_t ptr = block_size;
+    uint32_t lbn = from / block_size;
+    uint32_t offset = lbn * block_size;
+    uint16_t ptr = 0;
+    co_await read_block(lbn, block);
     while (offset < size)
     {
       if (ptr == block_size)
@@ -362,7 +360,7 @@ public:
       uint32_t start = offset;
       offset += entry->size;
 
-      if (callback(entry, start)) {
+      if (start >= from && callback(entry, start)) {
         auto *ret = (DirectoryEntryHeader *)operator new(entry->size);
         memcpy(ret, entry, entry->size);
         delete[] block;
@@ -441,6 +439,7 @@ public:
   }
 
   sync<void> flush() override {
+    auto proof = co_await lock;
     for (uint32_t i = 0; i < CACHED_BLOCKS; i++) {
       auto *entry = (uint32_t*)(cache + i*entry_size);
       if (*entry == uint32_t(-1)) continue;
@@ -479,6 +478,18 @@ public:
     auto* entry = co_await slot(block_number);
     memcpy(entry+1, data, block_size);
   }
+
+  sync<int64_t> write(uint32_t offset, uint32_t len, const char *data) override {
+    uint32_t size = co_await size_in_bytes();
+    if (offset > size) co_return -1;
+    uint32_t start = offset % block_size;
+    uint32_t count = std::min({len, size - offset, block_size - start});
+    if (count == 0) co_return 0;
+    auto proof = co_await lock;
+    auto *entry = co_await slot(offset / block_size);
+    memcpy(reinterpret_cast<char *>(entry + 1) + start, data, count);
+    co_return count;
+  }
 };
 
 // This class encapsulates the implementation of the Ext2 file system
@@ -505,6 +516,10 @@ public:
   // compatible with our directory entry parsing (name length is 8 bits).
   static constexpr uint32_t INCOMPAT_FILETYPE = 0x2;
   static constexpr uint32_t INCOMPAT_SUPPORTED = INCOMPAT_FILETYPE;
+
+  sync<bool> directory_types() {
+    co_return (co_await superblock.readonly()).data().required_features & INCOMPAT_FILETYPE;
+  }
 
   // Mount an existing file system residing on the given device
   // Panics if the file system is invalid
@@ -633,8 +648,6 @@ public:
   // gets a new block, preferring sequential, then in the same block group, then just linear scan
   struct BlockProvision { uint32_t block; int32_t error; };
   sync<BlockProvision> provision_block(uint32_t targetBlock, uint32_t targetInode) {
-    if ((co_await superblock.readonly()).data().unallocated_blocks == 0) co_return {0, Syscall::ENOSPC}; // out of blocks!
-
     const uint32_t BLOCK_SIZE = co_await get_block_size();
     const uint32_t BGDT_OFFSET = (SUPERBLOCK_OFFSET/BLOCK_SIZE + 1)*BLOCK_SIZE; // the block after the superblock
     auto ro_proof = co_await superblock.readonly();
@@ -642,7 +655,7 @@ public:
     const uint32_t INODES_PER_GROUP = ro_proof.data().inodes_per_group;
     const uint32_t BLOCKS_PER_GROUP = ro_proof.data().blocks_per_group;
 
-    uint32_t total_block_groups = (ro_proof.data().total_blocks + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
+    uint32_t total_block_groups = (ro_proof.data().total_blocks - FIRST_DATA_BLOCK + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
     ro_proof.unlock();
 
     auto bgdt_proof = co_await bgdt_lock;
@@ -665,14 +678,13 @@ public:
     descriptor.free_blocks -= 1;
     co_await device->write(BGDT_OFFSET + block_group * sizeof(BlockGroupDescriptor)
       + offsetof(BlockGroupDescriptor, free_blocks), descriptor.free_blocks);
-    bgdt_proof.unlock();
-
     auto wr_proof = co_await superblock;
     wr_proof.data().unallocated_blocks -= 1;
     co_await device->write(SUPERBLOCK_OFFSET + offsetof(Ext2Superblock, unallocated_blocks), wr_proof.data().unallocated_blocks);
 
     uint32_t block = wr_proof.data().superblock_block_num + block_group * BLOCKS_PER_GROUP + block_idx;
     wr_proof.unlock();
+    bgdt_proof.unlock();
 
     auto *empty = (char*)malloc(BLOCK_SIZE);
     memset(empty, 0, BLOCK_SIZE);
@@ -709,12 +721,12 @@ public:
       bg->count++;
     }
 
+    auto proof = co_await bgdt_lock;
     auto *bitmap = (char*)malloc(BLOCK_SIZE);
     while (block_groups) {
       uint32_t block_group = block_groups->block_group;
       auto *f = block_groups->frees;
 
-      auto proof = co_await bgdt_lock;
       BlockGroupDescriptor descriptor{};
       co_await device->read(BGDT_OFFSET + block_group * sizeof(BlockGroupDescriptor), descriptor);
       descriptor.free_blocks += block_groups->count;
@@ -747,9 +759,7 @@ public:
   }
 
   struct FileResult { StrongRef<Node> file; int64_t error; };
-  sync<FileResult> create(StrongRef<Node> start, char *path, uint32_t mode) {
-    if ((co_await superblock.readonly()).data().unallocated_inodes == 0) co_return {{}, Syscall::ENOSPC}; // out of inodes!
-
+  sync<FileResult> create(StrongRef<Node> start, char *path, uint32_t mode, bool exclusive = false) {
     struct Copy { char *p; ~Copy() { delete[] p; } } copy{new char[strlen(path) + 1]};
     memcpy(copy.p, path, strlen(path) + 1);
     char *slash = nullptr;
@@ -769,11 +779,12 @@ public:
     if (!co_await dir->is_dir()) co_return {{}, Syscall::ENOTDIR};
 
     auto dir_proof = co_await dir->dir_lock; // one create at a time per directory
-    if (auto exists = co_await dir->find_entry_inode(name); exists != nullptr)
+    if (auto exists = co_await dir->find_entry_inode(name); exists != nullptr) {
+      if (exclusive) co_return {{}, Syscall::EEXIST};
       co_return {co_await get_node(exists->inode), 0};
+    }
 
     uint32_t now = Sys::unix_time();
-    co_await dir->edit_inode([now](Ext2Inode& inode) { inode.ctime = std::max(inode.ctime, now); });
 
     const uint32_t BLOCK_SIZE = co_await get_block_size();
     const uint32_t BGDT_OFFSET = (SUPERBLOCK_OFFSET/BLOCK_SIZE + 1)*BLOCK_SIZE; // the block after the superblock
@@ -788,27 +799,29 @@ public:
     auto bgdt_proof = co_await bgdt_lock;
 
     BlockGroupDescriptor descriptor{};
-    co_await device->read(BGDT_OFFSET + block_group * sizeof(BlockGroupDescriptor), descriptor);
+    uint32_t descriptor_offset = BGDT_OFFSET + block_group * sizeof(BlockGroupDescriptor);
+    co_await device->read(descriptor_offset, descriptor);
 
     while (descriptor.free_inodes == 0) {
       block_group = (block_group+1) % total_block_groups;
-      ASSERT(block_group != o_block_group); // already checked above
+      if (block_group == o_block_group) co_return {{}, Syscall::ENOSPC};
 
-      co_await device->read(BGDT_OFFSET + block_group * sizeof(BlockGroupDescriptor), descriptor);
+      descriptor_offset = BGDT_OFFSET + block_group * sizeof(BlockGroupDescriptor);
+      co_await device->read(descriptor_offset, descriptor);
     }
 
     uint32_t inode_idx = co_await take_bit(descriptor.inode_bitmap, INODES_PER_GROUP, 0);
     uint32_t inode_number = 1 + inode_idx + INODES_PER_GROUP*block_group;
 
     descriptor.free_inodes -= 1;
-    co_await device->write(BGDT_OFFSET + block_group * sizeof(BlockGroupDescriptor)
+    co_await device->write(descriptor_offset
       + offsetof(BlockGroupDescriptor, free_inodes), descriptor.free_inodes);
-    bgdt_proof.unlock();
 
     auto wr_proof = co_await superblock;
     wr_proof.data().unallocated_inodes -= 1;
     co_await device->write(SUPERBLOCK_OFFSET + offsetof(Ext2Superblock, unallocated_inodes), wr_proof.data().unallocated_inodes);
     wr_proof.unlock();
+    bgdt_proof.unlock();
 
     Ext2Inode inode{
       .mode = (uint16_t)((mode & 0xFFF) | Ext2Inode::File),
@@ -834,24 +847,44 @@ public:
     });
 
     uint32_t rec = entry != nullptr ? entry->size - used : BLOCK_SIZE;
-    if (entry != nullptr && used != 0) {
-      uint16_t shrunk = used;
-      co_await dir->write(rec_start + offsetof(DirectoryEntryHeader, size), shrunk);
-    }
     auto *buffer = (DirectoryEntryHeader*)malloc(rec);
     memset(buffer, 0, rec);
     buffer->inode = inode_number;
     buffer->size = rec;
     buffer->name_length_low = (uint8_t)name_len;
+    if (co_await directory_types()) buffer->type_or_name_length_high = 1;
     memcpy(buffer+1, name, name_len);
-    co_await dir->write_all(offset, rec, (char*)buffer);
+    int64_t written = co_await dir->write_all(offset, rec, (char*)buffer);
     free(buffer);
 
-    auto ret = StrongRef{new Node{inode_number, BLOCK_SIZE, inode_offset, inode, device, this}};
-    auto cache = co_await inode_cache;
-    cache.data().put(inode_number, WeakRef{ret});
+    if (written != rec) {
+      auto group = co_await bgdt_lock;
+      Ext2Inode empty{};
+      co_await device->write(inode_offset, empty);
+      uint32_t bitmap_offset = descriptor.inode_bitmap * BLOCK_SIZE + inode_idx / 8;
+      uint8_t bits;
+      co_await device->read(bitmap_offset, bits);
+      bits &= ~(1u << (inode_idx % 8));
+      co_await device->write(bitmap_offset, bits);
+      co_await device->read(descriptor_offset, descriptor);
+      descriptor.free_inodes++;
+      co_await device->write(descriptor_offset + offsetof(BlockGroupDescriptor, free_inodes), descriptor.free_inodes);
+      auto sb = co_await superblock;
+      sb.data().unallocated_inodes++;
+      co_await device->write(SUPERBLOCK_OFFSET + offsetof(Ext2Superblock, unallocated_inodes), sb.data().unallocated_inodes);
+      if (written < 0) co_return {{}, int32_t(written)};
+      co_return {{}, Syscall::ENOSPC};
+    }
+    if (used != 0) {
+      uint16_t shrunk = used;
+      co_await dir->write(rec_start + offsetof(DirectoryEntryHeader, size), shrunk);
+    }
+    co_await dir->edit_inode([now](Ext2Inode &directory) {
+      directory.ctime = std::max(directory.ctime, now);
+      directory.mtime = std::max(directory.mtime, now);
+    });
 
-    co_return {ret, 0};
+    co_return {co_await get_node(inode_number), 0};
   }
 
   // Traverse "path" starting at the given node

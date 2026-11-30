@@ -76,7 +76,7 @@ public:
   void set_status(uint32_t flags) {
     __atomic_store_n(&status_flags, flags & Syscall::O_STATUS_FLAGS, __ATOMIC_RELEASE);
   }
-  uint32_t get_fl() const {
+  virtual uint32_t get_fl() const {
     uint32_t mode = rd && wr ? Syscall::O_RDWR : wr ? Syscall::O_WRONLY : Syscall::O_RDONLY;
     return mode | status();
   }
@@ -92,6 +92,7 @@ public:
   virtual sync<int64_t> seek(int64_t offset, uint64_t whence);
   virtual sync<int64_t> pread(char *buf, uint64_t len, uint64_t offset);
   virtual sync<int64_t> pwrite(const char *buf, uint64_t len, uint64_t offset);
+  virtual sync<int64_t> getdents(char *buf, uint64_t len);
 
   virtual sync<int64_t> ioctl(uint64_t cmd, uint64_t arg);
 

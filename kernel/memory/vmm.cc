@@ -83,6 +83,39 @@ static impl::AddressSpace *address_spaces = nullptr;
 // Fork must not publish a copied page table halfway through an invalidation.
 static BlockingLock fork_truncate_lock;
 
+struct LockedAddressSpaces {
+  struct Space {
+    Space *next;
+    StrongRef<impl::AddressSpace> as;
+    BlockingLock::Proof proof{nullptr};
+  };
+
+  Space *head = nullptr;
+  BlockingLock::Proof fork_guard{nullptr};
+
+  sync<void> lock() {
+    fork_guard = co_await fork_truncate_lock;
+    {
+      LockGuard guard(address_spaces_lock);
+      for (auto *as = address_spaces; as; as = as->next) {
+        StrongRef<impl::AddressSpace> hold{as->self};
+        if (hold != nullptr) head = new Space{head, hold};
+      }
+    }
+    for (auto *space = head; space; space = space->next) {
+      space->proof = co_await space->as->vma_list_lock;
+    }
+  }
+
+  ~LockedAddressSpaces() {
+    while (head) {
+      auto *space = head;
+      head = head->next;
+      delete space;
+    }
+  }
+};
+
 StrongRef<impl::AddressSpace> impl::AddressSpace::create() {
   StrongRef as{new AddressSpace(VA{physMem.alloc()}.va())};
   as->self = as;
@@ -740,30 +773,23 @@ sync<void> VMM::copy_address_space(StrongRef<impl::AddressSpace> src, StrongRef<
 }
 
 sync<void> VMM::truncate_file(StrongRef<Node> file, uint32_t length) {
-  auto fork_guard = co_await fork_truncate_lock;
-  struct Space {
-    Space *next;
-    StrongRef<impl::AddressSpace> as;
-    BlockingLock::Proof proof{nullptr};
-  };
-  Space *spaces = nullptr;
-  {
-    LockGuard g(address_spaces_lock);
-    for (auto *as = address_spaces; as; as = as->next) {
-      StrongRef<impl::AddressSpace> hold{as->self};
-      if (hold != nullptr) spaces = new Space{spaces, hold};
-    }
-  }
+  auto writer = co_await file->write_lock;
+  LockedAddressSpaces spaces;
   // Lock VMAs before the page cache, matching faults/unmap. Other VM operations
   // hold only one VMA lock; fork is excluded above. Keep faults out until shootdown.
-  for (auto *s = spaces; s; s = s->next) s->proof = co_await s->as->vma_list_lock;
+  co_await spaces.lock();
   auto cache = co_await file->mapped_blocks;
   uint64_t old_size = co_await file->size_in_bytes();
+  if (length > old_size && old_size % FRAME_SIZE) {
+    uint64_t tail = old_size % FRAME_SIZE;
+    auto page = cache.data().get(old_size - tail);
+    if (page.has_value()) memset((char *)VA((*page)->ppn).va() + tail, 0, FRAME_SIZE - tail);
+  }
+  co_await file->truncate(length);
   if (length < old_size) {
-    co_await file->truncate(length);
     auto *list = new DeferredFreeList();
     uint64_t first_removed = (uint64_t(length) + FRAME_SIZE - 1) / FRAME_SIZE;
-    for (auto *s = spaces; s; s = s->next) {
+    for (auto *s = spaces.head; s; s = s->next) {
       // reset() leaves no VMAs before destroy() frees the page-table root.
       auto *root = (PageTableEntry*)s->as->cr3;
       for (auto *a = s->as->memory_areas; a; a = a->next) {
@@ -808,12 +834,60 @@ sync<void> VMM::truncate_file(StrongRef<Node> file, uint32_t length) {
     list->flush();
     delete list;
   }
-  cache.unlock();
-  while (spaces) {
-    auto *s = spaces;
-    spaces = s->next;
-    delete s;
+}
+
+sync<int64_t> VMM::flush_file(StrongRef<Node> file) {
+  LockedAddressSpaces spaces;
+  co_await spaces.lock();
+  auto cache = co_await file->mapped_blocks;
+  for (auto *space = spaces.head; space; space = space->next) {
+    auto *root = (PageTableEntry *)space->as->cr3;
+    for (auto *area = space->as->memory_areas; area; area = area->next) {
+      if (area->free || area->file != file || !(area->flags & MAP_SHARED)) continue;
+      for (uint64_t i = 0; i < area->length; i++) {
+        auto *pte = find_entry(VPN{area->base + i}, root);
+        if (pte == nullptr || !pte->dirty) continue;
+        auto page = cache.data().get(area->offset + i * FRAME_SIZE);
+        if (page.has_value() && (*page)->ppn.ppn() == pte->ppn) (*page)->dirty = true;
+      }
+    }
   }
+
+  struct DirtyPage {
+    DirtyPage *next;
+    uint64_t offset;
+    Node::FileMapping *page;
+  };
+  DirtyPage *dirty = nullptr;
+  cache.data().for_each([&](uint64_t offset, Node::FileMapping *page) {
+    if (page->dirty) dirty = new DirtyPage{dirty, offset, page};
+  });
+
+  uint64_t size = co_await file->size_in_bytes();
+  int64_t result = 0;
+  while (dirty) {
+    auto *entry = dirty;
+    dirty = entry->next;
+    auto *page = entry->page;
+    bool written = true;
+    if (entry->offset < size) {
+      written = co_await file->write_uncached(entry->offset, min(FRAME_SIZE, size - entry->offset),
+        (const char *)VA(page->ppn).va());
+    }
+    if (!written) {
+      result = Syscall::ENOSPC;
+    } else {
+      page->dirty = false;
+      if (page->refcount == 0) {
+        cache.data().remove(entry->offset);
+        physMem.free(page->ppn);
+        delete page;
+        if (--file->orphan_pages == 0) file->cache_pin = nullptr;
+      }
+    }
+    delete entry;
+  }
+  co_return result;
 }
 
 void impl::map(VPN vpn, PPN ppn, bool user, bool write, bool no_execute, uint64_t root)

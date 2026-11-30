@@ -41,6 +41,7 @@ public:
   bool is_symlink() const { return (mode & Syscall::S_IFMT) == Syscall::S_IFLNK; }
 
   virtual sync<StrongRef<PseudoNode>> lookup(const char *name);
+  virtual StrongRef<PseudoNode> at(uint64_t index);
   virtual sync<int64_t> open(bool rd, bool wr, uint32_t status, StrongRef<impl::OpenFile> &out);
   virtual sync<int64_t> readlink(char *buf, uint64_t len);
   virtual sync<int64_t> stat(impl::FileStat &out);
@@ -62,7 +63,7 @@ public:
   ~PseudoDir() override;
 
   bool add(StrongRef<PseudoNode> node, PseudoNode *raw);
-  StrongRef<PseudoNode> at(uint64_t index);
+  StrongRef<PseudoNode> at(uint64_t index) override;
 
   sync<StrongRef<PseudoNode>> lookup(const char *name) override;
   sync<int64_t> stat(impl::FileStat &out) override;
@@ -98,11 +99,14 @@ public:
 
 class PseudoDirFile : public impl::OpenFile {
   StrongRef<PseudoNode> dir;
+  Mutex<uint64_t> cursor{0};
 
 public:
   PseudoDirFile(StrongRef<PseudoNode> dir, uint32_t status) : OpenFile(true, false, status), dir(dir) {}
 
   sync<int64_t> read(char *buf, uint64_t len) override;
+  sync<int64_t> seek(int64_t offset, uint64_t whence) override;
+  sync<int64_t> getdents(char *buf, uint64_t len) override;
   sync<int64_t> stat(impl::FileStat &out) override;
   StrongRef<PseudoNode> pseudo() override { return dir; }
 };
@@ -142,6 +146,9 @@ sync<bool> is_file(const Location &at);
 sync<int64_t> resolve(impl::PCB *process, uint64_t dirfd, const char *path, uint32_t flags, Lookup &out);
 
 sync<int64_t> open(const Location &at, uint64_t flags, StrongRef<impl::OpenFile> &out);
+sync<int64_t> stat(const Location &at, impl::FileStat &out);
+sync<int64_t> readlink(const Location &at, char *buf, uint64_t size);
+sync<int64_t> getdents(const Location &at, uint64_t &cursor, char *buf, uint64_t size);
 
 sync<int64_t> path_of(const Location &at, char *buf, uint64_t size);
 

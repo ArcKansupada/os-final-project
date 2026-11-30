@@ -49,7 +49,9 @@ class SeekingFile : public OpenFile {
 
     sync<void> touch_mtime() {
         co_await file->edit_inode([] (Ext2Inode& inode) {
-            inode.mtime = std::max(inode.mtime, Sys::unix_time());
+            uint32_t now = Sys::unix_time();
+            inode.mtime = std::max(inode.mtime, now);
+            inode.ctime = std::max(inode.ctime, now);
         });
     }
 
@@ -93,14 +95,21 @@ public:
         co_return read;
     }
 
-    sync<int64_t> write(const char *buf, uint64_t len) override {
-        co_await touch_mtime();
+    sync<int64_t> write_user(const char *buf, uint64_t len) override {
+        auto proof = co_await file->write_lock;
+        co_return co_await OpenFile::write_user(buf, len);
+    }
 
+    sync<int64_t> write(const char *buf, uint64_t len) override {
         auto proof = co_await cursor;
-        if (status() & Syscall::O_APPEND) proof.data() = co_await file->size_in_bytes();
-        if (proof.data() >= UINT32_MAX) co_return 0;
-        int64_t written = co_await file->write_all(proof.data(), std::min<uint64_t>(len, UINT32_MAX - proof.data()), buf);
-        if (written > 0) proof.data() += written;
+        uint64_t offset = proof.data();
+        if (status() & Syscall::O_APPEND) offset = co_await file->size_in_bytes();
+        if (offset >= UINT32_MAX) co_return Syscall::EFBIG;
+        int64_t written = co_await file->write_all(offset, std::min<uint64_t>(len, UINT32_MAX - offset), buf);
+        if (written > 0) {
+            proof.data() = offset + written;
+            co_await touch_mtime();
+        }
 
         co_return written;
     }
@@ -113,10 +122,12 @@ public:
     }
 
     sync<int64_t> pwrite(const char *buf, uint64_t len, uint64_t offset) override {
-        co_await touch_mtime();
+        auto proof = co_await file->write_lock;
         if (status() & Syscall::O_APPEND) offset = co_await file->size_in_bytes();
         if (offset >= UINT32_MAX) co_return Syscall::EFBIG;
-        co_return co_await file->write_all(offset, std::min<uint64_t>(len, UINT32_MAX - offset), buf);
+        int64_t written = co_await file->write_all(offset, std::min<uint64_t>(len, UINT32_MAX - offset), buf);
+        if (written > 0) co_await touch_mtime();
+        co_return written;
     }
 
     sync<int64_t> ioctl(uint64_t cmd, uint64_t arg) override {
@@ -137,31 +148,23 @@ public:
     }
 
     sync<int64_t> stat(FileStat &out) override {
-        auto proof = co_await file->inode.readonly();
-        const Ext2Inode &inode = proof.data();
-        out = FileStat{};
-        out.dev = 1;
-        out.ino = file->number;
-        out.nlink = inode.links_count;
-        out.mode = inode.mode;
-        out.uid = inode.uid;
-        out.gid = inode.gid;
-        out.size = inode.size_low;
-        out.blksize = file->block_size;
-        out.blocks = inode.sectors;
-        out.atime = inode.atime;
-        out.mtime = inode.mtime;
-        out.ctime = inode.ctime;
-        co_return 0;
+        co_return co_await vfs::stat(vfs::Location{file, {}}, out);
+    }
+
+    sync<int64_t> getdents(char *buf, uint64_t len) override {
+        auto proof = co_await cursor;
+        co_return co_await vfs::getdents(vfs::Location{file, {}}, proof.data(), buf, len);
     }
 
     sync<int64_t> fsync() override {
+        auto proof = co_await file->write_lock;
+        int64_t result = co_await VMM::flush_file(file);
         co_await file->ext2->flush();
-        co_return 0;
+        co_return result;
     }
 
     sync<int64_t> truncate(uint64_t length) override {
-        if (!wr || co_await file->is_dir()) co_return Syscall::EINVAL;
+        if (!wr || !co_await file->is_file()) co_return Syscall::EINVAL;
         if (length > UINT32_MAX) co_return Syscall::EFBIG;
         co_await VMM::truncate_file(file, uint32_t(length));
         co_return 0;
