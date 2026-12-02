@@ -40,8 +40,9 @@ public:
   bool is_dir() const { return (mode & Syscall::S_IFMT) == Syscall::S_IFDIR; }
   bool is_symlink() const { return (mode & Syscall::S_IFMT) == Syscall::S_IFLNK; }
 
-  virtual sync<StrongRef<PseudoNode>> lookup(const char *name);
+  virtual sync<StrongRef<PseudoNode>> lookup(const char *name, impl::PCB *process);
   virtual StrongRef<PseudoNode> at(uint64_t index);
+  virtual StrongRef<PseudoNode> bind(impl::PCB *process);
   virtual sync<int64_t> open(bool rd, bool wr, uint32_t status, StrongRef<impl::OpenFile> &out);
   virtual sync<int64_t> readlink(char *buf, uint64_t len);
   virtual sync<int64_t> stat(impl::FileStat &out);
@@ -65,7 +66,7 @@ public:
   bool add(StrongRef<PseudoNode> node, PseudoNode *raw);
   StrongRef<PseudoNode> at(uint64_t index) override;
 
-  sync<StrongRef<PseudoNode>> lookup(const char *name) override;
+  sync<StrongRef<PseudoNode>> lookup(const char *name, impl::PCB *process) override;
   sync<int64_t> stat(impl::FileStat &out) override;
 };
 

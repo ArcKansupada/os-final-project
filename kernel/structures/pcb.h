@@ -665,6 +665,17 @@ public:
         LockGuard g{cwd_lock};
         cwd = dir;
     }
+    private:
+        StrongRef<Node> exe{};
+    public:
+        StrongRef<Node> get_exe() {
+            LockGuard g{cwd_lock};
+            return exe;
+        }
+        void set_exe(StrongRef<Node> file) {
+            LockGuard g{cwd_lock};
+            exe = file;
+        }
 
     // owned by the parent until wait_child reaps it
     StrongRef<PCB> children{};

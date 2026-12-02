@@ -169,6 +169,7 @@ sync<StrongRef<TCB>> PCB::create(StrongRef<Node> init, uint64_t stack_size) {
   StrongRef<PCB> pcb{new PCB{provision_pid()}};
   pcb->self = WeakRef{pcb};
   pcb->cwd = vfs::Location{fs->root, {}};
+  pcb->exe = init;
   { LockGuard g{pid_lock}; process_table.put(pcb->pid, WeakRef{pcb}); }
 
   StrongRef<TCB> thread = co_await pcb->create_thread(stack_size);
@@ -182,6 +183,7 @@ sync<StrongRef<PCB>> PCB::fork(const UserContext &ctx) {
     child->self = WeakRef{child};
     child->ppid = pid;
     child->set_cwd(get_cwd());
+    child->set_exe(get_exe());
     {
         LockGuard g{signal_lock};
         for (int i = 0; i < 16; ++i) child->actions[i] = actions[i];
@@ -249,6 +251,7 @@ sync<uint64_t> PCB::exec(TCB *t, StrongRef<Node> file, char **argv, char **envp)
     alive.data() = 1;
 
     fd_table.exec_triggered();
+    set_exe(file);
 
     CCB::current()->current_thread = t;
     co_await VMM::reset(as);

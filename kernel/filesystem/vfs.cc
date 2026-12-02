@@ -63,7 +63,7 @@ sync<Location> parent_of(const Location &at) {
   co_return Location{{}, StrongRef<PseudoNode>{at.pseudo->parent->self}};
 }
 
-sync<Location> lookup_child(const Location &at, const char *name) {
+sync<Location> lookup_child(const Location &at, const char *name, impl::PCB *process) {
   if (at.node != nullptr) {
     if (is_root(at.node)) {
       auto top = mounted(name);
@@ -73,9 +73,10 @@ sync<Location> lookup_child(const Location &at, const char *name) {
     auto entry = co_await at.node->find_entry_inode(name);
     if (entry == nullptr) co_return Location{};
     auto child = co_await impl::fs->get_node(entry->inode);
+    child->parent_hint = at.node->number;
     co_return Location{child, {}};
   }
-  co_return Location{{}, co_await at.pseudo->lookup(name)};
+  co_return Location{{}, co_await at.pseudo->lookup(name, process)};
 }
 
 sync<int64_t> read_link(const Location &at, char *buf, uint64_t size) {
@@ -152,7 +153,7 @@ struct PathBuffers {
   }
 };
 
-sync<int64_t> walk(Location cur, const char *path, uint32_t flags, Lookup &out) {
+sync<int64_t> walk(impl::PCB *process, Location cur, const char *path, uint32_t flags, Lookup &out) {
   uint64_t len = length(path);
   if (len > PATH_MAX) co_return Syscall::ENAMETOOLONG;
 
@@ -189,7 +190,7 @@ sync<int64_t> walk(Location cur, const char *path, uint32_t flags, Lookup &out) 
     Location child;
     if (streq(name, ".")) child = cur;
     else if (streq(name, "..")) child = co_await parent_of(cur);
-    else child = co_await lookup_child(cur, name);
+    else child = co_await lookup_child(cur, name, process);
 
     if (child.empty()) {
       if (last) {
@@ -240,7 +241,9 @@ sync<int64_t> walk(Location cur, const char *path, uint32_t flags, Lookup &out) 
 PseudoNode::PseudoNode(uint32_t mode, const char *name)
     : mode(mode), ino(__atomic_fetch_add(&next_ino, 1, __ATOMIC_RELAXED)), name(name) {}
 
-sync<StrongRef<PseudoNode>> PseudoNode::lookup(const char *) { co_return StrongRef<PseudoNode>{}; }
+sync<StrongRef<PseudoNode>> PseudoNode::lookup(const char *, impl::PCB *) { co_return StrongRef<PseudoNode>{}; }
+
+StrongRef<PseudoNode> PseudoNode::bind(impl::PCB *) { return StrongRef<PseudoNode>{self}; }
 
 StrongRef<PseudoNode> PseudoNode::at(uint64_t) { return {}; }
 
@@ -309,7 +312,7 @@ StrongRef<PseudoNode> PseudoDir::at(uint64_t index) {
   return {};
 }
 
-sync<StrongRef<PseudoNode>> PseudoDir::lookup(const char *name) {
+sync<StrongRef<PseudoNode>> PseudoDir::lookup(const char *name, impl::PCB *process) {
   StrongRef<PseudoNode> found{};
   {
     LockGuard g{lock};
@@ -320,6 +323,7 @@ sync<StrongRef<PseudoNode>> PseudoDir::lookup(const char *name) {
       }
     }
   }
+  if (found != nullptr) found = found->bind(process);
   co_return found;
 }
 
@@ -447,7 +451,7 @@ sync<int64_t> resolve(impl::PCB *process, uint64_t dirfd, const char *path, uint
       co_return 0;
     }
   }
-  co_return co_await walk(start, path, flags, out);
+  co_return co_await walk(process, start, path, flags, out);
 }
 
 sync<int64_t> open(const Location &at, uint64_t flags, StrongRef<impl::OpenFile> &out) {
@@ -578,6 +582,31 @@ sync<int64_t> getdents(const Location &at, uint64_t &cursor, char *buf, uint64_t
 
 sync<int64_t> path_of(const Location &at, char *buf, uint64_t size) {
   if (at.pseudo != nullptr) co_return at.pseudo->path(buf, size);
+
+  if (!co_await at.node->is_dir()) {
+    uint32_t hint = at.node->parent_hint;
+    if (hint == 0) co_return Syscall::ENOENT;
+    auto parent = co_await impl::fs->get_node(hint);
+    if (!co_await parent->is_dir() || co_await parent->n_links() == 0) co_return Syscall::ENOENT;
+    StrongRef<DirectoryEntryHeader> entry{};
+    {
+      auto directory = co_await parent->dir_lock;
+      entry = co_await parent->entry_it([number = at.node->number](DirectoryEntryHeader *e, uint32_t) {
+        return e->inode == number;
+      });
+    }
+    if (entry == nullptr) co_return Syscall::ENOENT;
+    int64_t n = co_await path_of(Location{parent, {}}, buf, size);
+    if (n < 0) co_return n;
+    uint64_t pos = n == 1 ? 0 : n;
+    uint64_t name_length = entry->name_length_low;
+    if (pos + 1 + name_length + 1 > size) co_return Syscall::ERANGE;
+    buf[pos++] = '/';
+    memcpy(buf + pos, entry.operator->() + 1, name_length);
+    pos += name_length;
+    buf[pos] = '\0';
+    co_return pos;
+  }
 
   struct Heap {
     char *p = new char[PATH_MAX];

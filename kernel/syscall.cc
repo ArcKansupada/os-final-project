@@ -30,6 +30,8 @@
 #include "kernel_main.h"
 #include "filesystem/vfs.h"
 #include "lib/print.h"
+#include "filesystem/vfs.h"
+#include "io/devices.h"
 
 extern "C" void syscallHandler_();
 
@@ -223,16 +225,138 @@ sync<int64_t> read_link(TCB *t, int32_t dirfd, const char *path, char *buf, int3
   co_return length;
 }
 
-sync<int64_t> access_path(TCB *t, const char *path, uint32_t mode) {
+sync<int64_t> access_path(TCB *t, int32_t dirfd, const char *path, uint32_t mode, uint32_t flags) {
   if (mode & ~7u) co_return Syscall::EINVAL;
+  if (flags & ~(Syscall::AT_EACCESS | Syscall::AT_SYMLINK_NOFOLLOW | Syscall::AT_EMPTY_PATH)) co_return Syscall::EINVAL;
+  uint32_t how = (flags & Syscall::AT_SYMLINK_NOFOLLOW ? 0 : vfs::FOLLOW) | (flags & Syscall::AT_EMPTY_PATH ? vfs::EMPTY_PATH : 0);
   vfs::Lookup found{};
-  if (int64_t error = co_await lookup_path(t, int32_t(Syscall::AT_FDCWD), path, vfs::FOLLOW, found)) co_return error;
+  if (int64_t error = co_await lookup_path(t, dirfd, path, how, found)) co_return error;
   if (mode & 1) {
     impl::FileStat stat{};
     if (int64_t error = co_await vfs::stat(found.found, stat)) co_return error;
     if ((stat.mode & Syscall::S_IFMT) != Syscall::S_IFDIR && !(stat.mode & 0111)) co_return Syscall::EACCES;
   }
   co_return 0;
+}
+sync<int64_t> make_directory(TCB *t, int32_t dirfd, const char *path, uint32_t mode) {
+  UniqueRef<vfs::Lookup> found{new vfs::Lookup};
+  vfs::Lookup &lookup = *found.operator->();
+  int64_t error = co_await lookup_path(t, dirfd, path, 0, lookup);
+  if (error == 0) co_return Syscall::EEXIST;
+  if (error != Syscall::ENOENT || lookup.parent.empty()) co_return error;
+  if (lookup.parent.node == nullptr) co_return Syscall::EACCES;
+  auto made = co_await impl::fs->create(lookup.parent.node, lookup.name, mode & 07777, true, Ext2Inode::Directory);
+  co_return made.error;
+}
+
+sync<int64_t> remove_path(TCB *t, int32_t dirfd, const char *path, bool directory) {
+  UniqueRef<vfs::Lookup> found{new vfs::Lookup};
+  vfs::Lookup &lookup = *found.operator->();
+  if (int64_t error = co_await lookup_path(t, dirfd, path, 0, lookup)) co_return error;
+
+  const char *name = lookup.name;
+  bool dot = name[0] == '.' && name[1] == '\0';
+  bool dotdot = name[0] == '.' && name[1] == '.' && name[2] == '\0';
+  if (directory) {
+    if (name[0] == '\0') co_return Syscall::EBUSY;
+    if (dot) co_return Syscall::EINVAL;
+    if (dotdot) co_return Syscall::ENOTEMPTY;
+  } else if (name[0] == '\0' || dot || dotdot) {
+    co_return Syscall::EISDIR;
+  }
+  if (lookup.found.pseudo != nullptr) {
+    co_return lookup.found.pseudo->parent == nullptr ? Syscall::EBUSY : Syscall::EACCES;
+  }
+  if (lookup.parent.node == nullptr) co_return Syscall::EACCES;
+  co_return co_await impl::fs->remove(lookup.parent.node, name, directory);
+}
+
+sync<int64_t> rename_path(TCB *t, int32_t old_dirfd, const char *old_path, int32_t new_dirfd, const char *new_path, uint64_t flags) {
+  if (flags & ~Syscall::RENAME_NOREPLACE) co_return Syscall::EINVAL;
+  UniqueRef<vfs::Lookup> from_ref{new vfs::Lookup}, to_ref{new vfs::Lookup};
+  vfs::Lookup &from = *from_ref.operator->();
+  vfs::Lookup &to = *to_ref.operator->();
+  if (int64_t error = co_await lookup_path(t, old_dirfd, old_path, 0, from)) co_return error;
+  int64_t to_error = co_await lookup_path(t, new_dirfd, new_path, 0, to);
+  if (to_error != 0 && (to_error != Syscall::ENOENT || to.parent.empty())) co_return to_error;
+
+  for (const char *name : {(const char *)from.name, (const char *)to.name}) {
+    bool dot = name[0] == '.' && name[1] == '\0';
+    bool dotdot = name[0] == '.' && name[1] == '.' && name[2] == '\0';
+    if (name[0] == '\0' || dot || dotdot) co_return Syscall::EBUSY;
+  }
+  if (from.found.pseudo != nullptr || to.found.pseudo != nullptr ||
+      from.parent.node == nullptr || to.parent.node == nullptr) co_return Syscall::EXDEV;
+  if (to.must_be_dir && !co_await vfs::is_dir(from.found)) co_return Syscall::ENOTDIR;
+
+  co_return co_await impl::fs->rename(from.parent.node, from.name, to.parent.node, to.name, flags & Syscall::RENAME_NOREPLACE);
+}
+
+struct LinuxStatfs {
+  int64_t type, bsize, blocks, bfree, bavail, files, ffree;
+  int32_t fsid[2];
+  int64_t namelen, frsize, flags, spare[4];
+};
+static_assert(sizeof(LinuxStatfs) == 120);
+
+constexpr int64_t EXT2_SUPER_MAGIC = 0xEF53;
+constexpr int64_t PROC_SUPER_MAGIC = 0x9fa0;
+constexpr int64_t TMPFS_MAGIC = 0x01021994;
+constexpr int64_t PIPEFS_MAGIC = 0x50495045;
+
+sync<int64_t> statfs_of(const vfs::Location &at, void *buf) {
+  LinuxStatfs out{};
+  out.namelen = vfs::NAME_MAX;
+  out.bsize = out.frsize = FRAME_SIZE;
+  if (at.node != nullptr) {
+    auto usage = co_await impl::fs->usage();
+    out.type = EXT2_SUPER_MAGIC;
+    out.bsize = out.frsize = usage.block_size;
+    out.blocks = usage.blocks;
+    out.bfree = usage.free_blocks;
+    out.bavail = usage.available_blocks;
+    out.files = usage.inodes;
+    out.ffree = usage.free_inodes;
+    out.fsid[0] = 1;
+  } else if (at.pseudo != nullptr) {
+    const vfs::PseudoNode *top = at.pseudo.operator->();
+    while (top->parent != nullptr) top = top->parent;
+    out.type = top == vfs::proc() ? PROC_SUPER_MAGIC : TMPFS_MAGIC;
+    out.fsid[0] = vfs::PSEUDO_DEV;
+  } else {
+    out.type = PIPEFS_MAGIC;
+  }
+  if (!write_user(buf, &out, sizeof(out))) co_return Syscall::EFAULT;
+  co_return 0;
+}
+
+sync<int64_t> truncate_path(TCB *t, const char *path, int64_t length) {
+  if (length < 0) co_return Syscall::EINVAL;
+  vfs::Lookup found{};
+  if (int64_t error = co_await lookup_path(t, int32_t(Syscall::AT_FDCWD), path, vfs::FOLLOW, found)) co_return error;
+  if (co_await vfs::is_dir(found.found)) co_return Syscall::EISDIR;
+  if (!co_await vfs::is_file(found.found)) co_return Syscall::EINVAL;
+  if (uint64_t(length) > UINT32_MAX) co_return Syscall::EFBIG;
+  co_await VMM::truncate_file(found.found.node, uint32_t(length));
+  co_return 0;
+}
+
+int64_t getrandom_user(char *buf, uint64_t len, uint64_t flags) {
+  constexpr uint64_t ALLOWED = Syscall::GRND_NONBLOCK | Syscall::GRND_RANDOM | Syscall::GRND_INSECURE;
+  if (flags & ~ALLOWED) return Syscall::EINVAL;
+  if ((flags & Syscall::GRND_RANDOM) && (flags & Syscall::GRND_INSECURE)) return Syscall::EINVAL;
+  len = std::min<uint64_t>(len, 0x1ffffff);
+  if (len != 0 && !user_range(uintptr_t(buf), len)) return Syscall::EFAULT;
+  char chunk[256];
+  uint64_t total = 0;
+  while (total < len) {
+    uint64_t n = std::min<uint64_t>(sizeof(chunk), len - total);
+    devices::random_bytes(chunk, n);
+    uint64_t left = VMM::copy_user_(buf + total, chunk, n);
+    total += n - left;
+    if (left != 0) return total ? int64_t(total) : Syscall::EFAULT;
+  }
+  return total;
 }
 
 sync<int64_t> pread_user(impl::OpenFile *file, char *buf, uint64_t len, int64_t offset) {
@@ -426,11 +550,63 @@ sync<uint64_t> dispatch(TCB *t) {
     if (uint32_t(c.r10) & 0x80000000u) co_return Syscall::EINVAL;
     co_return co_await stat_path(t, c.rdi, (const char *)c.rsi, c.rdx, (void *)c.r8, true);
   case Syscall::ACCESS:
-    co_return co_await access_path(t, (const char *)c.rdi, c.rsi);
+    co_return co_await access_path(t, int32_t(Syscall::AT_FDCWD), (const char *)c.rdi, c.rsi, 0);
+  case Syscall::FACCESSAT:
+    co_return co_await access_path(t, int32_t(c.rdi), (const char *)c.rsi, c.rdx, 0);
+  case Syscall::FACCESSAT2:
+    co_return co_await access_path(t, int32_t(c.rdi), (const char *)c.rsi, c.rdx, c.r10);
+  case Syscall::STATFS: {
+    vfs::Lookup found{};
+    if (int64_t error = co_await lookup_path(t, int32_t(Syscall::AT_FDCWD), (const char *)c.rdi, vfs::FOLLOW, found))
+      co_return error;
+    co_return co_await statfs_of(found.found, (void *)c.rsi);
+  }
+  case Syscall::FSTATFS: {
+    auto file = t->process->fd_table.get(uint32_t(c.rdi));
+    if (file == nullptr) co_return Syscall::EBADF;
+    co_return co_await statfs_of(vfs::Location{file->node(), file->pseudo()}, (void *)c.rsi);
+  }
+  case Syscall::TRUNCATE:
+    co_return co_await truncate_path(t, (const char *)c.rdi, int64_t(c.rsi));
+  case Syscall::FCHDIR: {
+    auto file = t->process->fd_table.get(uint32_t(c.rdi));
+    if (file == nullptr) co_return Syscall::EBADF;
+    vfs::Location at{file->node(), file->pseudo()};
+    if (at.empty() || !co_await vfs::is_dir(at)) co_return Syscall::ENOTDIR;
+    t->process->set_cwd(at);
+    co_return 0;
+  }
+  case Syscall::FLOCK: {
+    auto file = t->process->fd_table.get(uint32_t(c.rdi));
+    if (file == nullptr) co_return Syscall::EBADF;
+    uint64_t op = c.rsi & ~Syscall::LOCK_NB;
+    if (op != Syscall::LOCK_SH && op != Syscall::LOCK_EX && op != Syscall::LOCK_UN) co_return Syscall::EINVAL;
+    co_return 0;
+  }
   case Syscall::READLINK:
     co_return co_await read_link(t, int32_t(Syscall::AT_FDCWD), (const char *)c.rdi, (char *)c.rsi, c.rdx, false);
   case Syscall::READLINKAT:
     co_return co_await read_link(t, c.rdi, (const char *)c.rsi, (char *)c.rdx, c.r10, true);
+  case Syscall::MKDIR:
+    co_return co_await make_directory(t, int32_t(Syscall::AT_FDCWD), (const char *)c.rdi, c.rsi);
+  case Syscall::MKDIRAT:
+    co_return co_await make_directory(t, int32_t(c.rdi), (const char *)c.rsi, c.rdx);
+  case Syscall::GETRANDOM:
+    co_return getrandom_user((char *)c.rdi, c.rsi, c.rdx);
+  case Syscall::RENAME:
+    co_return co_await rename_path(t, int32_t(Syscall::AT_FDCWD), (const char *)c.rdi,
+                                   int32_t(Syscall::AT_FDCWD), (const char *)c.rsi, 0);
+  case Syscall::RENAMEAT:
+  case Syscall::RENAMEAT2:
+    co_return co_await rename_path(t, int32_t(c.rdi), (const char *)c.rsi, int32_t(c.rdx), (const char *)c.r10,
+                                   c.rax == Syscall::RENAMEAT2 ? c.r8 : 0);
+  case Syscall::UNLINK:
+    co_return co_await remove_path(t, int32_t(Syscall::AT_FDCWD), (const char *)c.rdi, false);
+  case Syscall::RMDIR:
+    co_return co_await remove_path(t, int32_t(Syscall::AT_FDCWD), (const char *)c.rdi, true);
+  case Syscall::UNLINKAT:
+    if (c.rdx & ~Syscall::AT_REMOVEDIR) co_return Syscall::EINVAL;
+    co_return co_await remove_path(t, int32_t(c.rdi), (const char *)c.rsi, c.rdx & Syscall::AT_REMOVEDIR);
   case Syscall::PREAD64: {
     auto file = t->process->fd_table.get(uint32_t(c.rdi));
     if (file == nullptr || !file->rd) co_return Syscall::EBADF;

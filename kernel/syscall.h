@@ -46,6 +46,11 @@ constexpr uint64_t IOCTL = 16;
 constexpr uint64_t PREAD64 = 17;
 constexpr uint64_t ACCESS = 21;
 constexpr uint64_t DUP = 32;
+constexpr uint64_t FLOCK = 73;
+constexpr uint64_t TRUNCATE = 76;
+constexpr uint64_t FCHDIR = 81;
+constexpr uint64_t STATFS = 137;
+constexpr uint64_t FSTATFS = 138;
 constexpr uint64_t DUP2 = 33;
 constexpr uint64_t FCNTL = 72;
 constexpr uint64_t FSYNC = 74;
@@ -63,6 +68,10 @@ constexpr uint64_t WAIT4 = 61;       // wait4(pid, status, options, rusage),
                                      //      rusage zeroed
 constexpr uint64_t GETCWD = 79;      // getcwd(buf, size), returns bytes including NUL
 constexpr uint64_t CHDIR = 80;       // chdir(path)
+constexpr uint64_t RENAME = 82;
+constexpr uint64_t MKDIR = 83;
+constexpr uint64_t RMDIR = 84;
+constexpr uint64_t UNLINK = 87;
 constexpr uint64_t READLINK = 89;
 constexpr uint64_t GETPPID = 110;    // getppid()
 constexpr uint64_t REBOOT = 169;     // reboot(magic, magic2, cmd, arg), all
@@ -74,7 +83,14 @@ constexpr uint64_t EXIT_GROUP = 231; // exit_group(code), the whole process
 constexpr uint64_t OPENAT = 257;     // openat(dirfd, path, flags, mode),
                                      //      ignore permissions and write to
                                      //      files
+constexpr uint64_t MKDIRAT = 258;
 constexpr uint64_t NEWFSTATAT = 262;
+constexpr uint64_t UNLINKAT = 263;
+constexpr uint64_t FACCESSAT = 269;
+constexpr uint64_t FACCESSAT2 = 439;
+constexpr uint64_t RENAMEAT = 264;
+constexpr uint64_t RENAMEAT2 = 316;
+constexpr uint64_t GETRANDOM = 318;
 constexpr uint64_t READLINKAT = 267;
 constexpr uint64_t DUP3 = 292;       // dup3(oldFd, newFd, flags)
 constexpr uint64_t PIPE2 = 293;      // pipe2(pipefd[2], flags)
@@ -145,6 +161,19 @@ constexpr uint32_t S_IFIFO = 0010000;
 // openat/execveat's flags (Linux's values)
 constexpr uint64_t AT_FDCWD = -100;
 constexpr uint64_t AT_SYMLINK_NOFOLLOW = 0x100;
+constexpr uint64_t AT_REMOVEDIR = 0x200;
+constexpr uint64_t AT_EACCESS = 0x200;
+
+constexpr uint64_t GRND_NONBLOCK = 1;
+constexpr uint64_t GRND_RANDOM = 2;
+constexpr uint64_t GRND_INSECURE = 4;
+
+constexpr uint64_t LOCK_SH = 1;
+constexpr uint64_t LOCK_EX = 2;
+constexpr uint64_t LOCK_NB = 4;
+constexpr uint64_t LOCK_UN = 8;
+
+constexpr uint64_t RENAME_NOREPLACE = 1;
 constexpr uint64_t AT_NO_AUTOMOUNT = 0x800;
 constexpr uint64_t AT_EMPTY_PATH = 0x1000;
 constexpr uint64_t AT_STATX_SYNC_TYPE = 0x6000;
@@ -182,7 +211,9 @@ constexpr int64_t EAGAIN = -11;
 constexpr int64_t ENOMEM = -12;
 constexpr int64_t EACCES = -13;
 constexpr int64_t EFAULT = -14;
+constexpr int64_t EBUSY = -16;
 constexpr int64_t EEXIST = -17;
+constexpr int64_t EXDEV = -18;
 constexpr int64_t ENODEV = -19;
 constexpr int64_t ENOTDIR = -20;
 constexpr int64_t EISDIR = -21;
@@ -196,6 +227,7 @@ constexpr int64_t EPIPE = -32;
 constexpr int64_t ERANGE = -34;
 constexpr int64_t ENAMETOOLONG = -36;
 constexpr int64_t ENOSYS = -38;
+constexpr int64_t ENOTEMPTY = -39;
 constexpr int64_t ELOOP = -40;
 constexpr int64_t EOVERFLOW = -75;
 

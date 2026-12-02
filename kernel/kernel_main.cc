@@ -33,6 +33,8 @@
 #include "lib/print.h"
 #include "filesystem/ramdisk.h"
 #include "lib/shared.h"
+#include "filesystem/vfs.h"
+#include "filesystem/procfs.h"
 
 namespace impl { StrongRef<Ext2> fs; }
 
@@ -43,6 +45,13 @@ async<void> kernel_main() {
     fs = co_await Ext2::mount(ide);
     vfs::init();
     devices::init();
+    procfs::init();
+
+    if ((co_await fs->find(fs->root, "tmp")).error == Syscall::ENOENT) {
+        char tmp[] = "tmp";
+        auto made = co_await fs->create(fs->root, tmp, 01777, true, Ext2Inode::Directory);
+        if (made.error != 0) KPRINT("no /tmp: error ?\n", Dec(-made.error));
+    }
 
     StrongRef<Node> init = (co_await fs->find(fs->root, "/sbin/init")).file;
     ASSERT(init != nullptr);

@@ -8,6 +8,7 @@
 #include "lib/ChainingHashMap.h"
 #include "lib/debug.h"
 #include "lib/heap.h"
+#include "async/async.h"
 #include "async/mutex.h"
 #include "lib/shared.h"
 #include "memory/physmem.h"
@@ -146,6 +147,7 @@ class Node : public BlockIO { // we implement BlockIO because we
 public:
   uint32_t number;
   StrongRef<Node> cache_pin; // retain unwritten ENOSPC pages across close/reopen
+  uint32_t parent_hint = 0;
   uint32_t orphan_pages = 0; // cached pages with no PTE references (under mapped_blocks)
   Mutex<Ext2Inode> inode;
   BlockingLock dir_lock{};
@@ -393,6 +395,49 @@ public:
     co_return entry;
   }
 
+  static bool same_name(const DirectoryEntryHeader *entry, const char *name, uint32_t length) {
+    if (entry->inode == 0 || entry->name_length_low != length) return false;
+    const char *entry_name = (const char *)(entry + 1);
+    for (uint32_t i = 0; i < length; i++) if (entry_name[i] != name[i]) return false;
+    return true;
+  }
+
+  sync<uint32_t> remove_entry(const char *name)
+  {
+    const uint32_t length = strlen(name);
+    uint32_t previous = 0, at = 0, size = 0, inode = 0;
+    co_await entry_it([&](DirectoryEntryHeader *entry, uint32_t offset) {
+      if (same_name(entry, name, length)) {
+        at = offset;
+        size = entry->size;
+        inode = entry->inode;
+        return true;
+      }
+      previous = offset;
+      return false;
+    });
+    if (inode == 0) co_return 0;
+
+    if (at % block_size == 0) {
+      uint32_t zero = 0;
+      co_await write(at + offsetof(DirectoryEntryHeader, inode), zero);
+    } else {
+      DirectoryEntryHeader before{};
+      co_await read(previous, before);
+      uint16_t merged = before.size + size;
+      co_await write(previous + offsetof(DirectoryEntryHeader, size), merged);
+    }
+    co_return inode;
+  }
+
+  sync<bool> is_empty_dir()
+  {
+    auto other = co_await entry_it([](DirectoryEntryHeader *entry, uint32_t) {
+      return entry->inode != 0 && !same_name(entry, ".", 1) && !same_name(entry, "..", 2);
+    });
+    co_return other == nullptr;
+  }
+
   // Returns the number of entries in a directory node
   // Panics if not a directory
   sync<uint32_t> entry_count()
@@ -577,7 +622,21 @@ public:
     co_return ext2;
   }
 
-  sync<void> flush() { co_await device->flush(); }
+  struct Usage { uint64_t block_size, blocks, free_blocks, available_blocks, inodes, free_inodes; };
+  sync<Usage> usage() {
+    auto proof = co_await superblock.readonly();
+    const Ext2Superblock &sb = proof.data();
+    uint64_t available = sb.unallocated_blocks > sb.superuser_blocks ? sb.unallocated_blocks - sb.superuser_blocks : 0;
+    co_return Usage{1024u << sb.block_size_shift, sb.total_blocks, sb.unallocated_blocks, available,
+                    sb.total_inodes, sb.unallocated_inodes};
+  }
+
+  Atomic<int64_t> reclaiming{0};
+
+  sync<void> flush() {
+    while (reclaiming.get() != 0) co_await yield();
+    co_await device->flush();
+  }
 
   ~Ext2() = default;
 
@@ -758,8 +817,262 @@ public:
     co_await device->write(SUPERBLOCK_OFFSET + offsetof(Ext2Superblock, unallocated_blocks), wr_proof.data().unallocated_blocks);
   }
 
+  static async<void> reclaim(Ext2 *ext2, uint32_t number, bool directory) {
+    ext2->reclaiming.fetch_add(1);
+    co_await yield();
+    {
+      auto node = co_await ext2->get_node(number);
+      bool fast_symlink = co_await node->is_symlink() && (co_await node->inode.readonly()).data().sectors == 0;
+      if (!fast_symlink) co_await node->truncate(0);
+    }
+    co_await ext2->free_inode(number, directory);
+    ext2->reclaiming.fetch_add(-1);
+  }
+
+  sync<int64_t> remove(StrongRef<Node> dir, const char *name, bool directory) {
+    auto dir_proof = co_await dir->dir_lock;
+    auto entry = co_await dir->find_entry_inode(name);
+    if (entry == nullptr) co_return Syscall::ENOENT;
+    auto node = co_await get_node(entry->inode);
+    const bool is_dir = co_await node->is_dir();
+    if (directory && !is_dir) co_return Syscall::ENOTDIR;
+    if (!directory && is_dir) co_return Syscall::EISDIR;
+
+    const uint32_t now = Sys::unix_time();
+    uint16_t links;
+    if (is_dir) {
+      auto child_proof = co_await node->dir_lock;
+      if (!co_await node->is_empty_dir()) co_return Syscall::ENOTEMPTY;
+      co_await dir->remove_entry(name);
+      co_await node->edit_inode([now](Ext2Inode &inode) { inode.links_count = 0; inode.ctime = now; });
+      links = 0;
+    } else {
+      co_await dir->remove_entry(name);
+      co_await node->edit_inode([now, &links](Ext2Inode &inode) {
+        links = --inode.links_count;
+        inode.ctime = now;
+      });
+    }
+    co_await dir->edit_inode([now, is_dir](Ext2Inode &parent) {
+      parent.mtime = std::max(parent.mtime, now);
+      parent.ctime = std::max(parent.ctime, now);
+      if (is_dir) parent.links_count--;
+    });
+
+    if (links == 0) {
+      node.free_hook([ext2 = this, number = node->number, is_dir] { reclaim(ext2, number, is_dir); });
+    }
+    co_return 0;
+  }
+
+  static uint8_t entry_type(uint16_t mode) {
+    switch (mode & 0xF000) {
+      case Ext2Inode::Directory: return 2;
+      case Ext2Inode::CharacterDevice: return 3;
+      case Ext2Inode::BlockDevice: return 4;
+      case Ext2Inode::FIFO: return 5;
+      case Ext2Inode::UnixSocket: return 6;
+      case Ext2Inode::SymbolicLink: return 7;
+      default: return 1;
+    }
+  }
+
+  sync<int64_t> add_entry(StrongRef<Node> dir, const char *name, uint32_t inode, uint16_t mode) {
+    const uint32_t BLOCK_SIZE = co_await get_block_size();
+    const uint32_t name_len = strlen(name);
+    if (name_len == 0 || name_len > 255) co_return Syscall::EINVAL;
+
+    // 4-byte aligned; reuse spare room
+    uint16_t need = (name_len + sizeof(DirectoryEntryHeader) + 3) & ~3u;
+    uint32_t offset = co_await dir->size_in_bytes();
+    uint32_t rec_start = offset, used = 0;
+    StrongRef<DirectoryEntryHeader> entry = co_await dir->entry_it([need, &offset, &rec_start, &used](DirectoryEntryHeader *entry, uint32_t off) {
+      uint32_t u = entry->inode != 0 ? (entry->name_length_low + sizeof(DirectoryEntryHeader) + 3) & ~3u : 0;
+      if (entry->size - u < need) return false;
+      rec_start = off;
+      used = u;
+      offset = off + u;
+      return true;
+    });
+
+    uint32_t rec = entry != nullptr ? entry->size - used : BLOCK_SIZE;
+    auto *buffer = (DirectoryEntryHeader*)malloc(rec);
+    memset(buffer, 0, rec);
+    buffer->inode = inode;
+    buffer->size = rec;
+    buffer->name_length_low = (uint8_t)name_len;
+    if (co_await directory_types()) buffer->type_or_name_length_high = entry_type(mode);
+    memcpy(buffer+1, name, name_len);
+    int64_t written = co_await dir->write_all(offset, rec, (char*)buffer);
+    free(buffer);
+
+    if (written != rec) co_return written < 0 ? written : Syscall::ENOSPC;
+    if (used != 0) {
+      uint16_t shrunk = used;
+      co_await dir->write(rec_start + offsetof(DirectoryEntryHeader, size), shrunk);
+    }
+    co_return 0;
+  }
+
+  sync<int64_t> entry_offset(StrongRef<Node> dir, const char *name) {
+    const uint32_t length = strlen(name);
+    int64_t found = -1;
+    co_await dir->entry_it([&](DirectoryEntryHeader *entry, uint32_t offset) {
+      if (!Node::same_name(entry, name, length)) return false;
+      found = offset;
+      return true;
+    });
+    co_return found;
+  }
+
+  sync<bool> is_ancestor(StrongRef<Node> ancestor, StrongRef<Node> dir) {
+    for (uint32_t depth = 0; depth < 4096; depth++) {
+      if (dir->number == ancestor->number) co_return true;
+      if (dir->number == root->number) co_return false;
+      auto up = co_await dir->find_entry_inode("..");
+      if (up == nullptr) co_return false;
+      dir = co_await get_node(up->inode);
+    }
+    co_return false;
+  }
+
+  BlockingLock rename_lock;
+
+  sync<int64_t> rename(StrongRef<Node> old_dir, const char *old_name,
+                       StrongRef<Node> new_dir, const char *new_name, bool no_replace) {
+    auto serial = co_await rename_lock;
+
+    BlockingLock::Proof first{nullptr}, second{nullptr};
+    if (old_dir->number == new_dir->number) {
+      first = co_await old_dir->dir_lock;
+    } else if (co_await is_ancestor(new_dir, old_dir)) {
+      first = co_await new_dir->dir_lock;
+      second = co_await old_dir->dir_lock;
+    } else {
+      first = co_await old_dir->dir_lock;
+      second = co_await new_dir->dir_lock;
+    }
+    if (co_await new_dir->n_links() == 0) co_return Syscall::ENOENT;
+
+    auto old_entry = co_await old_dir->find_entry_inode(old_name);
+    if (old_entry == nullptr) co_return Syscall::ENOENT;
+    auto node = co_await get_node(old_entry->inode);
+    const bool is_dir = co_await node->is_dir();
+    const uint16_t mode = (co_await node->inode.readonly()).data().mode;
+
+    auto new_entry = co_await new_dir->find_entry_inode(new_name);
+    if (new_entry != nullptr && new_entry->inode == node->number) co_return 0;
+    if (new_entry != nullptr && no_replace) co_return Syscall::EEXIST;
+    if (is_dir && co_await is_ancestor(node, new_dir)) co_return Syscall::EINVAL;
+
+    StrongRef<Node> victim{};
+    bool victim_dir = false;
+    BlockingLock::Proof victim_proof{nullptr};
+    if (new_entry != nullptr) {
+      victim = co_await get_node(new_entry->inode);
+      victim_dir = co_await victim->is_dir();
+      if (is_dir && !victim_dir) co_return Syscall::ENOTDIR;
+      if (!is_dir && victim_dir) co_return Syscall::EISDIR;
+      if (victim_dir) {
+        if (co_await is_ancestor(victim, old_dir)) co_return Syscall::ENOTEMPTY;
+        victim_proof = co_await victim->dir_lock;
+        if (!co_await victim->is_empty_dir()) co_return Syscall::ENOTEMPTY;
+      }
+    }
+
+    const uint32_t now = Sys::unix_time();
+
+    if (new_entry != nullptr) {
+      uint32_t at = uint32_t(co_await entry_offset(new_dir, new_name));
+      uint32_t number = node->number;
+      co_await new_dir->write(at + offsetof(DirectoryEntryHeader, inode), number);
+      if (co_await directory_types()) {
+        uint8_t type = entry_type(mode);
+        co_await new_dir->write(at + offsetof(DirectoryEntryHeader, type_or_name_length_high), type);
+      }
+    } else if (int64_t error = co_await add_entry(new_dir, new_name, node->number, mode)) {
+      co_return error;
+    }
+
+    co_await old_dir->remove_entry(old_name);
+
+    const bool moved_dir = is_dir && old_dir->number != new_dir->number;
+    if (moved_dir) {
+      auto moved = co_await node->dir_lock;
+      int64_t at = co_await entry_offset(node, "..");
+      uint32_t parent = new_dir->number;
+      if (at >= 0) co_await node->write(uint32_t(at) + offsetof(DirectoryEntryHeader, inode), parent);
+    }
+    co_await node->edit_inode([now](Ext2Inode &inode) { inode.ctime = now; });
+    node->parent_hint = new_dir->number;
+
+    uint16_t victim_links = 1;
+    if (victim != nullptr) {
+      co_await victim->edit_inode([now, victim_dir, &victim_links](Ext2Inode &inode) {
+        inode.links_count = victim_dir ? 0 : inode.links_count - 1;
+        inode.ctime = now;
+        victim_links = inode.links_count;
+      });
+    }
+
+    int new_links = (moved_dir ? 1 : 0) - (victim_dir ? 1 : 0);
+    co_await new_dir->edit_inode([now, new_links](Ext2Inode &inode) {
+      inode.links_count += new_links;
+      inode.mtime = std::max(inode.mtime, now);
+      inode.ctime = std::max(inode.ctime, now);
+    });
+    if (old_dir->number != new_dir->number) {
+      co_await old_dir->edit_inode([now, moved_dir](Ext2Inode &inode) {
+        if (moved_dir) inode.links_count--;
+        inode.mtime = std::max(inode.mtime, now);
+        inode.ctime = std::max(inode.ctime, now);
+      });
+    }
+
+    if (victim != nullptr && victim_links == 0) {
+      victim.free_hook([ext2 = this, number = victim->number, victim_dir] { reclaim(ext2, number, victim_dir); });
+    }
+    co_return 0;
+  }
+
+  sync<void> free_inode(uint32_t number, bool directory) {
+    const uint32_t BLOCK_SIZE = co_await get_block_size();
+    const uint32_t BGDT_OFFSET = (SUPERBLOCK_OFFSET/BLOCK_SIZE + 1)*BLOCK_SIZE;
+    const uint32_t INODES_PER_GROUP = (co_await superblock.readonly()).data().inodes_per_group;
+    const uint32_t INODE_SIZE = co_await get_inode_size();
+    const uint32_t group = (number - 1) / INODES_PER_GROUP;
+    const uint32_t index = (number - 1) % INODES_PER_GROUP;
+    const uint32_t descriptor_offset = BGDT_OFFSET + group * sizeof(BlockGroupDescriptor);
+
+    auto bgdt_proof = co_await bgdt_lock;
+    BlockGroupDescriptor descriptor{};
+    co_await device->read(descriptor_offset, descriptor);
+
+    Ext2Inode empty{};
+    co_await device->write(descriptor.inode_table * BLOCK_SIZE + index * INODE_SIZE, empty);
+
+    uint32_t bitmap_offset = descriptor.inode_bitmap * BLOCK_SIZE + index / 8;
+    uint8_t bits;
+    co_await device->read(bitmap_offset, bits);
+    bits &= ~(1u << (index % 8));
+    co_await device->write(bitmap_offset, bits);
+
+    descriptor.free_inodes++;
+    co_await device->write(descriptor_offset + offsetof(BlockGroupDescriptor, free_inodes), descriptor.free_inodes);
+    if (directory) {
+      descriptor.directories--;
+      co_await device->write(descriptor_offset + offsetof(BlockGroupDescriptor, directories), descriptor.directories);
+    }
+
+    auto sb = co_await superblock;
+    sb.data().unallocated_inodes++;
+    co_await device->write(SUPERBLOCK_OFFSET + offsetof(Ext2Superblock, unallocated_inodes), sb.data().unallocated_inodes);
+  }
+
   struct FileResult { StrongRef<Node> file; int64_t error; };
-  sync<FileResult> create(StrongRef<Node> start, char *path, uint32_t mode, bool exclusive = false) {
+  sync<FileResult> create(StrongRef<Node> start, char *path, uint32_t mode, bool exclusive = false,
+                          uint16_t type = Ext2Inode::File) {
+    const bool is_dir = type == Ext2Inode::Directory;
     struct Copy { char *p; ~Copy() { delete[] p; } } copy{new char[strlen(path) + 1]};
     memcpy(copy.p, path, strlen(path) + 1);
     char *slash = nullptr;
@@ -779,6 +1092,7 @@ public:
     if (!co_await dir->is_dir()) co_return {{}, Syscall::ENOTDIR};
 
     auto dir_proof = co_await dir->dir_lock; // one create at a time per directory
+    if (co_await dir->n_links() == 0) co_return {{}, Syscall::ENOENT};
     if (auto exists = co_await dir->find_entry_inode(name); exists != nullptr) {
       if (exclusive) co_return {{}, Syscall::EEXIST};
       co_return {co_await get_node(exists->inode), 0};
@@ -816,6 +1130,11 @@ public:
     descriptor.free_inodes -= 1;
     co_await device->write(descriptor_offset
       + offsetof(BlockGroupDescriptor, free_inodes), descriptor.free_inodes);
+    if (is_dir) {
+      descriptor.directories += 1;
+      co_await device->write(descriptor_offset
+        + offsetof(BlockGroupDescriptor, directories), descriptor.directories);
+    }
 
     auto wr_proof = co_await superblock;
     wr_proof.data().unallocated_inodes -= 1;
@@ -824,67 +1143,50 @@ public:
     bgdt_proof.unlock();
 
     Ext2Inode inode{
-      .mode = (uint16_t)((mode & 0xFFF) | Ext2Inode::File),
+      .mode = (uint16_t)((mode & 0xFFF) | type),
       .atime = now,
       .ctime = now,
       .mtime = now,
-      .links_count = 1,
+      .links_count = uint16_t(is_dir ? 2 : 1),
     };
     uint32_t inode_offset = descriptor.inode_table * BLOCK_SIZE + inode_idx * co_await get_inode_size();
     co_await device->write(inode_offset, inode);
 
-    // 4-byte aligned; reuse spare room
-    uint16_t need = (name_len + sizeof(DirectoryEntryHeader) + 3) & ~3u;
-    uint32_t offset = co_await dir->size_in_bytes();
-    uint32_t rec_start = offset, used = 0;
-    StrongRef<DirectoryEntryHeader> entry = co_await dir->entry_it([need, &offset, &rec_start, &used](DirectoryEntryHeader *entry, uint32_t off) {
-      uint32_t u = entry->inode != 0 ? (entry->name_length_low + sizeof(DirectoryEntryHeader) + 3) & ~3u : 0;
-      if (entry->size - u < need) return false;
-      rec_start = off;
-      used = u;
-      offset = off + u;
-      return true;
-    });
+    const bool types = co_await directory_types();
 
-    uint32_t rec = entry != nullptr ? entry->size - used : BLOCK_SIZE;
-    auto *buffer = (DirectoryEntryHeader*)malloc(rec);
-    memset(buffer, 0, rec);
-    buffer->inode = inode_number;
-    buffer->size = rec;
-    buffer->name_length_low = (uint8_t)name_len;
-    if (co_await directory_types()) buffer->type_or_name_length_high = 1;
-    memcpy(buffer+1, name, name_len);
-    int64_t written = co_await dir->write_all(offset, rec, (char*)buffer);
-    free(buffer);
+    if (is_dir) {
+      auto made = co_await get_node(inode_number);
+      auto *block = (char*)malloc(BLOCK_SIZE);
+      memset(block, 0, BLOCK_SIZE);
+      auto *dot = (DirectoryEntryHeader*)block;
+      *dot = {inode_number, 12, 1, uint8_t(types ? 2 : 0)};
+      memcpy(dot + 1, ".", 1);
+      auto *dotdot = (DirectoryEntryHeader*)(block + 12);
+      *dotdot = {dir->number, uint16_t(BLOCK_SIZE - 12), 2, uint8_t(types ? 2 : 0)};
+      memcpy(dotdot + 1, "..", 2);
+      int64_t filled = co_await made->write_all(0, BLOCK_SIZE, block);
+      free(block);
+      if (filled != int64_t(BLOCK_SIZE)) {
+        co_await made->truncate(0);
+        co_await free_inode(inode_number, true);
+        co_return {{}, filled < 0 ? filled : Syscall::ENOSPC};
+      }
+    }
 
-    if (written != rec) {
-      auto group = co_await bgdt_lock;
-      Ext2Inode empty{};
-      co_await device->write(inode_offset, empty);
-      uint32_t bitmap_offset = descriptor.inode_bitmap * BLOCK_SIZE + inode_idx / 8;
-      uint8_t bits;
-      co_await device->read(bitmap_offset, bits);
-      bits &= ~(1u << (inode_idx % 8));
-      co_await device->write(bitmap_offset, bits);
-      co_await device->read(descriptor_offset, descriptor);
-      descriptor.free_inodes++;
-      co_await device->write(descriptor_offset + offsetof(BlockGroupDescriptor, free_inodes), descriptor.free_inodes);
-      auto sb = co_await superblock;
-      sb.data().unallocated_inodes++;
-      co_await device->write(SUPERBLOCK_OFFSET + offsetof(Ext2Superblock, unallocated_inodes), sb.data().unallocated_inodes);
-      if (written < 0) co_return {{}, int32_t(written)};
-      co_return {{}, Syscall::ENOSPC};
+    if (int64_t added = co_await add_entry(dir, name, inode_number, inode.mode)) {
+      if (is_dir) co_await (co_await get_node(inode_number))->truncate(0);
+      co_await free_inode(inode_number, is_dir);
+      co_return {{}, added};
     }
-    if (used != 0) {
-      uint16_t shrunk = used;
-      co_await dir->write(rec_start + offsetof(DirectoryEntryHeader, size), shrunk);
-    }
-    co_await dir->edit_inode([now](Ext2Inode &directory) {
+    co_await dir->edit_inode([now, is_dir](Ext2Inode &directory) {
       directory.ctime = std::max(directory.ctime, now);
       directory.mtime = std::max(directory.mtime, now);
+      if (is_dir) directory.links_count++;
     });
 
-    co_return {co_await get_node(inode_number), 0};
+    auto made = co_await get_node(inode_number);
+    made->parent_hint = dir->number;
+    co_return {made, 0};
   }
 
   // Traverse "path" starting at the given node
@@ -931,6 +1233,7 @@ private:
 
       StrongRef<Node> node = co_await get_node(entry->inode);
       if (node == nullptr) co_return {{}, {}, Syscall::ENOENT};
+      node->parent_hint = dir->number;
 
       bool last = path[0] == '\x00';
       while (co_await node->is_symlink() && (!last || followFinal))

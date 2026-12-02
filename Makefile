@@ -40,7 +40,8 @@ KERNEL = build/kernel.elf
 # its size is a power of two: the image is padded to RAMDISK_BYTES).
 # share=off: the kernel's writes stay in QEMU's copy, the file doesn't change.
 BOOT_IMAGE = build/boot.img
-RAMDISK_BYTES = 16M
+DISK_SIZE ?= 10m
+RAMDISK_BYTES ?= 16M
 
 # QEMU's disks for the test whose disk image is $1
 qemu_disk_flags = -drive file=${BOOT_IMAGE},index=0,media=disk,format=raw,file.locking=off \
@@ -278,10 +279,16 @@ LIMINE_FILES := limine.conf limine/limine-bios.sys limine/BOOTX64.EFI
 # every disk image has 4K blocks
 BLOCK_SIZE = 4096
 
-MKFS = mkfs.ext2 -q -b ${BLOCK_SIZE} -i ${BLOCK_SIZE} -d ${TESTS_DIR}/$*.dir  -I 128 -t ext2 ${TEST_BUILD}$*.data 10m
+MKFS = mkfs.ext2 -q -b ${BLOCK_SIZE} -i ${BLOCK_SIZE} -d ${TESTS_DIR}/$*.dir  -I 128 -t ext2 ${TEST_BUILD}$*.data ${DISK_SIZE}
 
+${TEST_BUILD}disk_size: check_disk_size
+	@mkdir -p ${TEST_BUILD}
+	@echo "${DISK_SIZE} ${RAMDISK_BYTES}" | cmp -s - $@ || echo "${DISK_SIZE} ${RAMDISK_BYTES}" > $@
+
+check_disk_size: ;
+.PHONY: check_disk_size
 # (made again when the test's init is: make -C tN.dir builds it)
-${TEST_DATA} : ${TEST_BUILD}%.data : Makefile ${TESTS_DIR}/%.dir/sbin/init
+${TEST_DATA} : ${TEST_BUILD}%.data : Makefile ${TESTS_DIR}/%.dir/sbin/init ${TEST_BUILD}disk_size
 	@mkdir -p ${TEST_BUILD}
 	@rm -f ${TEST_BUILD}$*.data
 	(${MKFS} -E revision=0 2> /dev/null) || ${MKFS} -r 0
