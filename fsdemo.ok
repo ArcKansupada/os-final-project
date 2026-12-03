@@ -1,0 +1,42 @@
+*** filesystem demo on the course kernel
+Press Space to start recording mode. With automated input the demo runs straight through.
+Creating /tmp/fsdemo with staging and world directories.
+ok: /tmp is writable and fstatfs reports ext2 capacity
+[1/5] Replace a world save under /tmp/fsdemo
+  Path or open file            Contents   Inode
+Before writing the temporary save
+  world/save                   world-v1   A
+  stage/pending                missing
+  /tmp/fsdemo/stage/: (empty)
+  /tmp/fsdemo/world/: save
+After writing through the memory mapping, before sync
+  world/save                   world-v1   A
+  stage/pending                world-v2   B
+  /tmp/fsdemo/stage/: pending
+  /tmp/fsdemo/world/: save
+After sync and rename
+  world/save                   world-v2   B
+  stage/pending                missing
+  File opened at the start     world-v1   A
+  A = original file, B = replacement file
+  /tmp/fsdemo/stage/: (empty)
+  /tmp/fsdemo/world/: save
+ok: renamed world-v2 over world-v1; the original descriptor still reads world-v1
+[2/5] Move a directory, check its new parent, and remove a file that is still open.
+  The unlinked file still reads: still here
+ok: directory move updates ..; rmdir and unlink preserve the expected lifetime rules
+[3/5] Read the running executable path, inspect a memory mapping, and request random bytes.
+  Running executable: /sbin/init
+ok: /proc/self/exe is /sbin/init; /proc/self/maps lists the writable shared save mapping
+ok: getrandom, /dev/random, and /dev/urandom each return 32 bytes
+[4/5] Check Linux file information, descriptor controls, and basic devices.
+ok: file metadata, access, symbolic links, and capacity checks agree
+ok: duplicated handles share their read position and report bytes left
+ok: executing an open program preserves ordinary handles and closes flagged handles
+ok: a program can change folders and rename, truncate, and unlink by name
+ok: /dev/null discards writes and /dev/zero returns zeros
+[5/5] Start four workers for 32 rounds of appending, renaming, and exclusive creates.
+ok: 4 workers appended 128 intact 8 KiB records
+ok: 128 cross-directory replacements stayed readable; 32 exclusive creates had one winner each
+ok: statfs free block and inode counts returned to their starting values
+*** filesystem demo passed
