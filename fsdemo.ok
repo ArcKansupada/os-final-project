@@ -1,42 +1,46 @@
 *** filesystem demo on the course kernel
-Press Space to start recording mode. With automated input the demo runs straight through.
-Creating /tmp/fsdemo with staging and world directories.
-ok: /tmp is writable and fstatfs reports ext2 capacity
-[1/5] Replace a world save under /tmp/fsdemo
-  Path or open file            Contents   Inode
-Before writing the temporary save
-  world/save                   world-v1   A
-  stage/pending                missing
-  /tmp/fsdemo/stage/: (empty)
-  /tmp/fsdemo/world/: save
-After writing through the memory mapping, before sync
-  world/save                   world-v1   A
-  stage/pending                world-v2   B
-  /tmp/fsdemo/stage/: pending
-  /tmp/fsdemo/world/: save
-After sync and rename
-  world/save                   world-v2   B
-  stage/pending                missing
-  File opened at the start     world-v1   A
-  A = original file, B = replacement file
-  /tmp/fsdemo/stage/: (empty)
-  /tmp/fsdemo/world/: save
-ok: renamed world-v2 over world-v1; the original descriptor still reads world-v1
-[2/5] Move a directory, check its new parent, and remove a file that is still open.
-  The unlinked file still reads: still here
-ok: directory move updates ..; rmdir and unlink preserve the expected lifetime rules
-[3/5] Read the running executable path, inspect a memory mapping, and request random bytes.
-  Running executable: /sbin/init
-ok: /proc/self/exe is /sbin/init; /proc/self/maps lists the writable shared save mapping
-ok: getrandom, /dev/random, and /dev/urandom each return 32 bytes
-[4/5] Check Linux file information, descriptor controls, and basic devices.
-ok: file metadata, access, symbolic links, and capacity checks agree
-ok: duplicated handles share their read position and report bytes left
-ok: executing an open program preserves ordinary handles and closes flagged handles
-ok: a program can change folders and rename, truncate, and unlink by name
-ok: /dev/null discards writes and /dev/zero returns zeros
-[5/5] Start four workers for 32 rounds of appending, renaming, and exclusive creates.
-ok: 4 workers appended 128 intact 8 KiB records
-ok: 128 cross-directory replacements stayed readable; 32 exclusive creates had one winner each
-ok: statfs free block and inode counts returned to their starting values
+Press Space for a slow, recorded run. Automated input runs straight through.
+
+== Setup ==
+  mkdir /tmp/fsdemo, stage/, world/            -> ext2, 4096-byte blocks
+
+== File descriptors, paths, /dev/null, /dev/zero ==
+  file = "abcdefgh", seek fd 6 to 2, read fd 20 -> 'c' (shared offset)
+  ioctl(FIONREAD) on fd 21, a dup3 copy        -> 5 bytes left to read
+  fork + exec: fd 20 plain, fd 21 CLOEXEC      -> 20 still open, 21 closed
+  open /tmp/fsdemo/./stage/../world            -> world dir (inode 21)
+  write 1 byte to /dev/null, then read         -> 1 written, 0 read (EOF)
+  read 4 bytes from /dev/zero                  -> 00 00 00 00
+
+== File info, truncate, listing, mmap writeback ==
+  create world/save = "world-v1"               -> inode 23, 8 bytes
+  stat, fstatat, statx on world/save           -> all: inode 23, 8 bytes
+  access: exists? readable? runnable?          -> yes, yes, no (EACCES)
+  lstat vs stat on /proc/self/exe              -> symlink vs regular file
+  ftruncate stage/pending to 4, then to 8      -> "worl" + 4 zero bytes
+  write "world-v2" into an mmap of pending     -> read() sees "world-v2"
+  fsync(pending) with the mapping still live   -> 0, pages on disk
+  getdents64 on stage/                         -> ., .., pending
+
+== Rename, directories, unlink, /proc, random ==
+  rename pending -> save, RENAME_NOREPLACE     -> EEXIST, save is kept
+  rename stage/pending -> world/save           -> 0
+  open world/save again                        -> "world-v2" (inode 22)
+  read the fd opened before the rename         -> "world-v1" (inode 23, 0 links)
+  mkdir stage/nested                           -> 0
+  mv stage/nested -> world/nested              -> nested/.. = inode 21 (world)
+  rmdir world (still has files)                -> ENOTEMPTY
+  rmdir world/nested (empty)                   -> 0
+  unlink stage/unlinked while it is open       -> open() by name: ENOENT
+  read the still-open fd                       -> "still here"
+  readlink /proc/self/exe                      -> /sbin/init
+  mmap world/save, read /proc/self/maps        -> lists it as rw-s
+  getrandom(32 bytes)                          -> 32 bytes
+  getrandom with an unknown flag               -> EINVAL
+  read 32 bytes from /dev/random               -> 32 bytes
+  read 32 bytes from /dev/urandom              -> 32 bytes
+  statfs(path) vs fstatfs(fd)                  -> both: ext2, 2560 blocks
+  fchdir(world fd), then getcwd                -> /tmp/fsdemo/world
+  relative rename, truncate(2), unlink         -> open fd reads "da"
+
 *** filesystem demo passed

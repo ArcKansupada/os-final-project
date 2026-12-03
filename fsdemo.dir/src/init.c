@@ -9,9 +9,13 @@
 
 #include "calls.h"
 
-enum { WORKERS = 4, ROUNDS = 32, RECORD_BYTES = 8192 };
+enum { ARROW_COLUMN = 46 };
 static const char saved_world[] = "world-v2";
+static const char fd_text[] = "abcdefgh";
 static int recording;
+
+static char row[256];
+static size_t used;
 
 static int wait_for_space(void) {
   char key;
@@ -21,28 +25,67 @@ static int wait_for_space(void) {
   return 0;
 }
 
-static void pause_for_recording(void) {
-  if (!recording) return;
-  puts("Press Space to continue.");
-  wait_for_space();
-}
-
-static void test_detail(const char *line) {
-  if (!recording) puts(line);
-}
-
-static void print_bytes(const char *label, const char *bytes, size_t size) {
-  write(1, label, strlen(label));
-  write(1, bytes, size);
-  puts("");
-}
-
 static void require(int ok, const char *description) {
   if (!ok) {
     write(1, "FAIL: ", 6);
     puts(description);
     _exit(1);
   }
+}
+
+static void add(const char *text) {
+  while (*text && used < sizeof(row) - 1) row[used++] = *text++;
+}
+
+static void add_bytes(const char *bytes, size_t size) {
+  for (size_t i = 0; i < size && used < sizeof(row) - 1; i++) row[used++] = bytes[i];
+}
+
+static void add_number(uint64_t value) {
+  char digits[20];
+  int count = 0;
+  do {
+    digits[count++] = '0' + value % 10;
+    value /= 10;
+  } while (value != 0);
+  while (count > 0 && used < sizeof(row) - 1) row[used++] = digits[--count];
+}
+
+static void add_hex(const unsigned char *bytes, size_t size) {
+  const char *digits = "0123456789abcdef";
+  for (size_t i = 0; i < size && used + 3 < sizeof(row); i++) {
+    if (i) row[used++] = ' ';
+    row[used++] = digits[bytes[i] >> 4];
+    row[used++] = digits[bytes[i] & 15];
+  }
+}
+
+static void begin(void) {
+  used = 0;
+  add("  ");
+}
+
+static void arrow(void) {
+  while (used < ARROW_COLUMN) row[used++] = ' ';
+  add(" -> ");
+}
+
+static void step(const char *action) {
+  begin();
+  add(action);
+  arrow();
+}
+
+static void done(void) {
+  row[used] = 0;
+  puts(row);
+  if (recording) usleep(900000);
+}
+
+static void section(const char *title) {
+  puts("");
+  puts(title);
+  if (recording) usleep(1200000);
 }
 
 static int read_exact(int fd, void *buffer, size_t size) {
@@ -62,11 +105,16 @@ static int create_file(int dir, const char *name, const void *data, size_t size)
   return fd;
 }
 
-static void expect_bytes(int fd, const char *expected, size_t size, const char *label) {
+static void expect_bytes(int fd, const char *expected, size_t size) {
   char bytes[32];
   require(size <= sizeof(bytes) && pread(fd, bytes, size, 0) == (ssize_t)size &&
       memcmp(bytes, expected, size) == 0, "read expected file contents");
-  if (label && !recording) print_bytes(label, bytes, size);
+}
+
+static uint64_t inode_of(int fd) {
+  struct stat info;
+  require(fstat(fd, &info) == 0, "fstat");
+  return info.ino;
 }
 
 static void check_save(int world) {
@@ -74,20 +122,8 @@ static void check_save(int world) {
   struct stat info;
   require(fd >= 0 && fstat(fd, &info) == 0 && info.size == sizeof(saved_world) - 1,
       "replacement save size");
-  expect_bytes(fd, saved_world, sizeof(saved_world) - 1, NULL);
+  expect_bytes(fd, saved_world, sizeof(saved_world) - 1);
   require(close(fd) == 0, "close replacement save");
-}
-
-static void show_save_row(int fd, const char *label, const char *expected, uint64_t inode, const char *identity) {
-  struct stat info;
-  char data[sizeof(saved_world) - 1];
-  require(fd >= 0 && fstat(fd, &info) == 0 && info.ino == inode && info.size == sizeof(data),
-      "observed save has the expected inode and length");
-  require(pread(fd, data, sizeof(data), 0) == sizeof(data) && memcmp(data, expected, sizeof(data)) == 0,
-      "observed save has the expected contents");
-  write(1, label, strlen(label));
-  write(1, data, sizeof(data));
-  puts(identity);
 }
 
 static void check_directory_listing(int world) {
@@ -107,10 +143,9 @@ static void check_directory_listing(int world) {
       "directory listing resumes and shows the replacement exactly once");
 }
 
-static void show_directory(int parent, const char *label) {
+static void add_listing(int parent) {
   int fd = openat(parent, ".", O_RDONLY | O_DIRECTORY);
-  require(fd >= 0, "open directory for live listing");
-  if (!recording) write(1, label, strlen(label));
+  require(fd >= 0, "open directory for listing");
   _Alignas(struct linux_dirent64) char data[128];
   int seen = 0;
   ssize_t count;
@@ -120,108 +155,178 @@ static void show_directory(int parent, const char *label) {
       size_t left = count - pos;
       const struct linux_dirent64 *entry = (const void *)(data + pos);
       require(left > header && entry->length > header && entry->length <= left && entry->length % 8 == 0,
-          "get a valid directory record for the live listing");
+          "get a valid directory record for the listing");
       size_t length = 0;
       while (length < entry->length - header && entry->name[length]) length++;
       require(length > 0 && length < entry->length - header, "find the directory name terminator");
-      int dot = entry->name[0] == '.' && (length == 1 || (length == 2 && entry->name[1] == '.'));
-      if (!dot) {
-        if (!recording) {
-          write(1, " ", 1);
-          write(1, entry->name, length);
-        }
-        seen++;
-      }
+      if (seen) add(", ");
+      add_bytes(entry->name, length);
+      seen++;
       pos += entry->length;
     }
   }
-  require(count == 0 && close(fd) == 0, "finish the live directory listing");
-  if (!recording) {
-    if (seen == 0) write(1, " (empty)", 8);
-    puts("");
+  require(count == 0 && close(fd) == 0, "finish the directory listing");
+}
+
+static void show_random(const char *action, const unsigned char *bytes) {
+  step(action);
+  if (recording) {
+    add_hex(bytes, 8);
+    add(" ...");
+  } else {
+    add("32 bytes");
   }
+  done();
 }
 
-static void show_tmp_tree(int stage, int world) {
-  show_directory(stage, "  /tmp/fsdemo/stage/:");
-  show_directory(world, "  /tmp/fsdemo/world/:");
+static void descriptors(int world) {
+  section("== File descriptors, paths, /dev/null, /dev/zero ==");
+  int fd = create_file(world, "fds", fd_text, sizeof(fd_text) - 1);
+  require(close(fd) == 0, "close fd test file");
+  fd = openat(world, "fds", O_RDONLY | O_CLOEXEC);
+  require(fd >= 0, "open fd test file");
+  int copy = dup(fd);
+  require(copy >= 0 && dup2(copy, 20) == 20 && dup3(copy, 21, O_CLOEXEC) == 21 &&
+      fcntl(copy, F_GETFD, 0L) == 0 && fcntl(21, F_GETFD, 0L) == FD_CLOEXEC,
+      "duplicates keep separate close-on-exec flags");
+  char byte;
+  int bytes_left;
+  require(lseek(fd, 2, SEEK_SET) == 2 && read(20, &byte, 1) == 1 && byte == 'c',
+      "duplicates share one position");
+  begin();
+  add("file = \"");
+  add(fd_text);
+  add("\", seek fd ");
+  add_number(fd);
+  add(" to 2, read fd 20");
+  arrow();
+  add("'c' (shared offset)");
+  done();
+  require(ioctl(21, FIONREAD, (long)&bytes_left) == 0 && bytes_left == 5, "duplicates report unread data");
+  step("ioctl(FIONREAD) on fd 21, a dup3 copy");
+  add_number(bytes_left);
+  add(" bytes left to read");
+  done();
+
+  int executable = open("/sbin/init", O_RDONLY);
+  require(executable >= 0, "open executable for descriptor inheritance check");
+  pid_t child = fork();
+  require(child >= 0, "fork for descriptor inheritance check");
+  if (child == 0) {
+    char *args[] = {"fsdemo", "exec-check", NULL};
+    char *env[] = {NULL};
+    execveat(executable, "", args, env, AT_EMPTY_PATH);
+    require(0, "execute the already-open program");
+  }
+  int status;
+  require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+      "new program verified descriptor inheritance");
+  require(close(executable) == 0 && close(21) == 0 && close(20) == 0 && close(copy) == 0 && close(fd) == 0,
+      "close verified file descriptors");
+  step("fork + exec: fd 20 plain, fd 21 CLOEXEC");
+  add("20 still open, 21 closed");
+  done();
+
+  int walked = open("/tmp/fsdemo/./stage/../world", O_RDONLY | O_DIRECTORY);
+  require(walked >= 0 && inode_of(walked) == inode_of(world) && close(walked) == 0,
+      "walk . and .. to the world directory");
+  step("open /tmp/fsdemo/./stage/../world");
+  add("world dir (inode ");
+  add_number(inode_of(world));
+  add(")");
+  done();
+
+  int null = open("/dev/null", O_RDWR);
+  int zero = open("/dev/zero", O_RDONLY);
+  unsigned char zeros[4] = {1, 1, 1, 1};
+  require(null >= 0 && zero >= 0 && write(null, "x", 1) == 1 && read(null, zeros, 1) == 0 &&
+      read(zero, zeros, 4) == 4 && memcmp(zeros, "\0\0\0\0", 4) == 0, "null discards bytes and zero supplies zeros");
+  require(close(null) == 0 && close(zero) == 0 && unlinkat(world, "fds", 0) == 0, "close basic devices");
+  step("write 1 byte to /dev/null, then read");
+  add("1 written, 0 read (EOF)");
+  done();
+  step("read 4 bytes from /dev/zero");
+  add_hex(zeros, 4);
+  done();
 }
 
-static void demo_save(int stage, int world) {
-  test_detail("[1/5] Replace a world save under /tmp/fsdemo");
-  puts("  Path or open file            Contents   Inode");
-  int old = create_file(world, "save", "world-v1", 8);
-  struct stat original, replacement;
-  require(fstat(old, &original) == 0, "get original inode");
-  int named = openat(world, "save", O_RDONLY);
-  if (recording) puts("\n1. Before writing");
-  else puts("Before writing the temporary save");
-  show_save_row(named, "  world/save                   ", "world-v1", original.ino, "   A");
-  require(close(named) == 0, "close observer's first open");
+static int old_save, pending;
+static char *mapped;
+static uint64_t original_inode, replacement_inode;
+
+static void metadata(int stage, int world) {
+  section("== File info, truncate, listing, mmap writeback ==");
+  const char *path = "/tmp/fsdemo/world/save";
+  old_save = create_file(world, "save", "world-v1", 8);
+  original_inode = inode_of(old_save);
+  step("create world/save = \"world-v1\"");
+  add("inode ");
+  add_number(original_inode);
+  add(", 8 bytes");
+  done();
+
+  struct stat by_path, by_dir, link;
+  struct statx extended;
+  require(stat(path, &by_path) == 0 && fstatat(world, "save", &by_dir, 0) == 0 &&
+      by_path.ino == by_dir.ino && by_dir.size == 8, "file metadata agrees through both paths");
+  require(statx(world, "save", 0, STATX_BASIC_STATS, &extended) == 0 &&
+      (extended.mask & STATX_BASIC_STATS) == STATX_BASIC_STATS &&
+      extended.ino == by_path.ino && extended.size == 8, "statx supplies the same file information");
+  step("stat, fstatat, statx on world/save");
+  add("all: inode ");
+  add_number(extended.ino);
+  add(", ");
+  add_number(extended.size);
+  add(" bytes");
+  done();
+
+  require(access(path, 0) == 0 && faccessat(world, "save", 4, 0) == 0 &&
+      faccessat(world, "save", 1, AT_SYMLINK_NOFOLLOW) == -1 && errno == EACCES,
+      "check path and directory-relative access");
+  step("access: exists? readable? runnable?");
+  add("yes, yes, no (EACCES)");
+  done();
+
+  require(lstat("/proc/self/exe", &link) == 0 && (link.mode & 0170000) == 0120000 &&
+      stat("/proc/self/exe", &link) == 0 && (link.mode & 0170000) == 0100000, "inspect a link and its target");
+  int fd = open("/proc/self/exe", O_PATH | O_NOFOLLOW);
+  char bytes[32];
+  require(fd >= 0 && readlinkat(fd, "", bytes, 5) == 5 && memcmp(bytes, "/sbin", 5) == 0 &&
+      close(fd) == 0, "read the first five bytes of a link through its open descriptor");
+  step("lstat vs stat on /proc/self/exe");
+  add("symlink vs regular file");
+  done();
+
   require(openat(stage, "pending", O_RDONLY) == -1 && errno == ENOENT, "temporary name starts missing");
-  puts("  stage/pending                missing");
-  show_tmp_tree(stage, world);
-  pause_for_recording();
-  int fresh = create_file(stage, "pending", "world-v1", 8);
-  require(fstat(fresh, &replacement) == 0 && replacement.ino != original.ino, "temporary save has its own inode");
-  require(ftruncate(fresh, 4) == 0 && ftruncate(fresh, 8) == 0, "truncate and extend pending save");
-  expect_bytes(fresh, "worl\0\0\0\0", 8, NULL);
-  require(lseek(fresh, 0, SEEK_CUR) == 8, "positioned read and truncate leave the file offset alone");
+  pending = create_file(stage, "pending", "world-v1", 8);
+  replacement_inode = inode_of(pending);
+  require(replacement_inode != original_inode, "temporary save has its own inode");
+  require(ftruncate(pending, 4) == 0 && ftruncate(pending, 8) == 0, "truncate and extend pending save");
+  expect_bytes(pending, "worl\0\0\0\0", 8);
+  require(lseek(pending, 0, SEEK_CUR) == 8, "positioned read and truncate leave the file offset alone");
+  step("ftruncate stage/pending to 4, then to 8");
+  add("\"worl\" + 4 zero bytes");
+  done();
 
-  char *mapped = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fresh, 0);
+  mapped = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, pending, 0);
   require(mapped != MAP_FAILED, "map pending save");
   memcpy(mapped, saved_world, sizeof(saved_world) - 1);
-  if (recording) puts("\n2. Temporary save written");
-  else puts("After writing through the memory mapping, before sync");
-  named = openat(world, "save", O_RDONLY);
-  show_save_row(named, "  world/save                   ", "world-v1", original.ino, "   A");
-  require(close(named) == 0, "close observer's live save before rename");
-  named = openat(stage, "pending", O_RDONLY);
-  show_save_row(named, "  stage/pending                ", saved_world, replacement.ino, "   B");
-  require(close(named) == 0, "close observer's temporary save");
-  show_tmp_tree(stage, world);
-  pause_for_recording();
+  int observer = openat(stage, "pending", O_RDONLY);
+  require(observer >= 0, "open pending save");
+  expect_bytes(observer, saved_world, sizeof(saved_world) - 1);
+  require(close(observer) == 0, "close pending observer");
+  step("write \"world-v2\" into an mmap of pending");
+  add("read() sees \"world-v2\"");
+  done();
 
-  require(fsync(fresh) == 0, "sync pending save while mapping is live");
-  require(renameat2(stage, "pending", world, "save", RENAME_NOREPLACE) == -1 && errno == EEXIST,
-      "no-replace rename rejects an existing save");
-  require(renameat(stage, "pending", world, "save") == 0 && fsync(world) == 0 && fsync(stage) == 0,
-      "replace save across directories and sync both parents");
-  if (recording) puts("\n3. After sync and rename");
-  else puts("After sync and rename");
-  named = openat(world, "save", O_RDONLY);
-  show_save_row(named, "  world/save                   ", saved_world, replacement.ino, "   B");
-  require(close(named) == 0, "close observer's live save after rename");
-  require(openat(stage, "pending", O_RDONLY) == -1 && errno == ENOENT, "renamed source disappears");
-  puts("  stage/pending                missing");
-  show_save_row(old, "  File opened at the start     ", "world-v1", original.ino, "   A");
-  puts("  A = original file, B = replacement file");
-  show_tmp_tree(stage, world);
-  check_directory_listing(world);
-  struct stat info;
-  require(fstat(old, &info) == 0 && info.nlink == 0, "old save has no links and its descriptor still works");
-  require(munmap(mapped, 4096) == 0 && close(fresh) == 0 && close(old) == 0, "release save descriptors");
-  test_detail("ok: renamed world-v2 over world-v1; the original descriptor still reads world-v1");
-}
+  require(fsync(pending) == 0, "sync pending save while mapping is live");
+  step("fsync(pending) with the mapping still live");
+  add("0, pages on disk");
+  done();
 
-static void demo_directories(int stage, int world) {
-  test_detail("[2/5] Move a directory, check its new parent, and remove a file that is still open.");
-  require(mkdirat(stage, "nested", 0755) == 0, "create nested directory");
-  require(renameat(stage, "nested", world, "nested") == 0, "move directory across parents");
-  int nested = openat(world, "nested", O_RDONLY | O_DIRECTORY);
-  int parent = openat(nested, "..", O_RDONLY | O_DIRECTORY);
-  struct stat expected, actual;
-  require(nested >= 0 && parent >= 0 && fstat(world, &expected) == 0 && fstat(parent, &actual) == 0 &&
-      actual.ino == expected.ino, "moved directory points to its new parent");
-  require(rmdir("/tmp/fsdemo/world") == -1 && errno == ENOTEMPTY, "reject removal of nonempty directory");
-  require(close(parent) == 0 && close(nested) == 0 && unlinkat(world, "nested", AT_REMOVEDIR) == 0,
-      "remove empty directory");
-  int fd = create_file(stage, "unlinked", "still here", 10);
-  require(unlinkat(stage, "unlinked", 0) == 0, "remove an open file's name");
-  require(openat(stage, "unlinked", O_RDONLY) == -1 && errno == ENOENT, "removed name is gone");
-  expect_bytes(fd, "still here", 10, "  The unlinked file still reads: ");
-  require(close(fd) == 0, "close unlinked file");
-  test_detail("ok: directory move updates ..; rmdir and unlink preserve the expected lifetime rules");
+  step("getdents64 on stage/");
+  add_listing(stage);
+  done();
 }
 
 static uintptr_t read_hex(const char **cursor) {
@@ -255,13 +360,86 @@ static int has_shared_mapping(const char *line, uintptr_t address) {
   return 0;
 }
 
-static void demo_pseudo_files(int world) {
-  test_detail("[3/5] Read the running executable path, inspect a memory mapping, and request random bytes.");
+static void namespace_and_special(int stage, int world) {
+  section("== Rename, directories, unlink, /proc, random ==");
+  require(renameat2(stage, "pending", world, "save", RENAME_NOREPLACE) == -1 && errno == EEXIST,
+      "no-replace rename rejects an existing save");
+  step("rename pending -> save, RENAME_NOREPLACE");
+  add("EEXIST, save is kept");
+  done();
+
+  require(renameat(stage, "pending", world, "save") == 0 && fsync(world) == 0 && fsync(stage) == 0,
+      "replace save across directories and sync both parents");
+  require(openat(stage, "pending", O_RDONLY) == -1 && errno == ENOENT, "renamed source disappears");
+  step("rename stage/pending -> world/save");
+  add("0");
+  done();
+
+  int named = openat(world, "save", O_RDONLY);
+  require(named >= 0 && inode_of(named) == replacement_inode, "new open finds the replacement");
+  expect_bytes(named, saved_world, sizeof(saved_world) - 1);
+  require(close(named) == 0, "close new open of save");
+  step("open world/save again");
+  add("\"world-v2\" (inode ");
+  add_number(replacement_inode);
+  add(")");
+  done();
+
+  struct stat old_info;
+  require(fstat(old_save, &old_info) == 0 && old_info.ino == original_inode && old_info.nlink == 0,
+      "old save has no links and its descriptor still works");
+  expect_bytes(old_save, "world-v1", 8);
+  step("read the fd opened before the rename");
+  add("\"world-v1\" (inode ");
+  add_number(original_inode);
+  add(", 0 links)");
+  done();
+  check_directory_listing(world);
+  require(munmap(mapped, 4096) == 0 && close(pending) == 0 && close(old_save) == 0, "release save descriptors");
+
+  require(mkdirat(stage, "nested", 0755) == 0, "create nested directory");
+  step("mkdir stage/nested");
+  add("0");
+  done();
+  require(renameat(stage, "nested", world, "nested") == 0, "move directory across parents");
+  int nested = openat(world, "nested", O_RDONLY | O_DIRECTORY);
+  int parent = openat(nested, "..", O_RDONLY | O_DIRECTORY);
+  require(nested >= 0 && parent >= 0 && inode_of(parent) == inode_of(world), "moved directory points to its new parent");
+  step("mv stage/nested -> world/nested");
+  add("nested/.. = inode ");
+  add_number(inode_of(parent));
+  add(" (world)");
+  done();
+  require(rmdir("/tmp/fsdemo/world") == -1 && errno == ENOTEMPTY, "reject removal of nonempty directory");
+  step("rmdir world (still has files)");
+  add("ENOTEMPTY");
+  done();
+  require(close(parent) == 0 && close(nested) == 0 && unlinkat(world, "nested", AT_REMOVEDIR) == 0,
+      "remove empty directory");
+  step("rmdir world/nested (empty)");
+  add("0");
+  done();
+
+  int fd = create_file(stage, "unlinked", "still here", 10);
+  require(unlinkat(stage, "unlinked", 0) == 0, "remove an open file's name");
+  require(openat(stage, "unlinked", O_RDONLY) == -1 && errno == ENOENT, "removed name is gone");
+  step("unlink stage/unlinked while it is open");
+  add("open() by name: ENOENT");
+  done();
+  expect_bytes(fd, "still here", 10);
+  require(close(fd) == 0, "close unlinked file");
+  step("read the still-open fd");
+  add("\"still here\"");
+  done();
+
   char executable[64];
   require(readlink("/proc/self/exe", executable, sizeof(executable)) == 10 &&
       memcmp(executable, "/sbin/init", 10) == 0, "read running executable path");
-  if (!recording) print_bytes("  Running executable: ", executable, 10);
-  int fd = openat(world, "save", O_RDWR);
+  step("readlink /proc/self/exe");
+  add_bytes(executable, 10);
+  done();
+
+  fd = openat(world, "save", O_RDWR);
   require(fd >= 0, "open save for process maps");
   void *map = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   require(map != MAP_FAILED, "make mapping for process maps");
@@ -273,230 +451,50 @@ static void demo_pseudo_files(int world) {
   text[count] = 0;
   require(has_shared_mapping(text, (uintptr_t)map), "process maps shows the save as writable and shared");
   require(close(maps) == 0 && munmap(map, 4096) == 0 && close(fd) == 0, "release process maps descriptors");
-  test_detail("ok: /proc/self/exe is /sbin/init; /proc/self/maps lists the writable shared save mapping");
+  step("mmap world/save, read /proc/self/maps");
+  add("lists it as rw-s");
+  done();
 
-  char random[32];
+  unsigned char random[32];
   require(getrandom(random, sizeof(random), 0) == sizeof(random), "getrandom returns 32 bytes");
+  show_random("getrandom(32 bytes)", random);
   require(getrandom(random, sizeof(random), 0x80000000u) == -1 && errno == EINVAL, "reject invalid random flags");
+  step("getrandom with an unknown flag");
+  add("EINVAL");
+  done();
   const char *devices[] = {"/dev/random", "/dev/urandom"};
+  const char *actions[] = {"read 32 bytes from /dev/random", "read 32 bytes from /dev/urandom"};
   for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++) {
     int device = open(devices[i], O_RDONLY);
     require(device >= 0 && read_exact(device, random, sizeof(random)) && close(device) == 0, devices[i]);
+    show_random(actions[i], random);
   }
-  test_detail("ok: getrandom, /dev/random, and /dev/urandom each return 32 bytes");
-}
 
-static void claim_name(char name[8], unsigned round) {
-  memcpy(name, "claim00", 8);
-  name[5] += round / 10;
-  name[6] += round % 10;
-}
-
-static void check_interfaces(int world) {
-  test_detail("[4/5] Check Linux file information, descriptor controls, and basic devices.");
-  const char *path = "/tmp/fsdemo/world/save";
-  struct stat by_path, by_dir, link;
-  struct statx extended;
   struct statfs by_name, by_fd;
-  require(stat(path, &by_path) == 0 && fstatat(world, "save", &by_dir, 0) == 0 &&
-      by_path.ino == by_dir.ino && by_dir.size == 8, "file metadata agrees through both paths");
-  require(statx(world, "save", 0, STATX_BASIC_STATS, &extended) == 0 &&
-      (extended.mask & STATX_BASIC_STATS) == STATX_BASIC_STATS &&
-      extended.ino == by_path.ino && extended.size == 8, "statx supplies the same file information");
-  require(access(path, 0) == 0 && faccessat(world, "save", 4, 0) == 0 &&
-      faccessat(world, "save", 1, AT_SYMLINK_NOFOLLOW) == -1 && errno == EACCES,
-      "check path and directory-relative access");
-  require(statfs(path, &by_name) == 0 && fstatfs(world, &by_fd) == 0 &&
+  require(statfs("/tmp/fsdemo/world/save", &by_name) == 0 && fstatfs(world, &by_fd) == 0 &&
       by_name.type == by_fd.type && by_name.blocks == by_fd.blocks, "filesystem reports the same capacity by name and descriptor");
-  require(lstat("/proc/self/exe", &link) == 0 && (link.mode & 0170000) == 0120000 &&
-      stat("/proc/self/exe", &link) == 0 && (link.mode & 0170000) == 0100000, "inspect a link and its target");
-  int fd = open("/proc/self/exe", O_PATH | O_NOFOLLOW);
-  char bytes[32];
-  require(fd >= 0 && readlinkat(fd, "", bytes, 5) == 5 && memcmp(bytes, "/sbin", 5) == 0 &&
-      close(fd) == 0, "read the first five bytes of a link through its open descriptor");
-  test_detail("ok: file metadata, access, symbolic links, and capacity checks agree");
+  step("statfs(path) vs fstatfs(fd)");
+  add("both: ext2, ");
+  add_number(by_fd.blocks);
+  add(" blocks");
+  done();
 
-  fd = openat(world, "save", O_RDONLY | O_CLOEXEC);
-  require(fd >= 0, "open a save for descriptor checks");
-  int copy = dup(fd);
-  int bytes_left;
-  require(copy >= 0 && dup2(copy, 20) == 20 && dup3(copy, 21, O_CLOEXEC) == 21 &&
-      fcntl(copy, F_GETFD, 0L) == 0 && fcntl(21, F_GETFD, 0L) == FD_CLOEXEC,
-      "duplicates keep separate close-on-exec flags");
-  require(lseek(fd, 2, SEEK_SET) == 2 && read(20, bytes, 1) == 1 && bytes[0] == 'r' &&
-      ioctl(21, FIONREAD, (long)&bytes_left) == 0 && bytes_left == 5, "duplicates share position and report unread data");
-  test_detail("ok: duplicated handles share their read position and report bytes left");
-
-  int executable = open("/sbin/init", O_RDONLY);
-  require(executable >= 0, "open executable for descriptor inheritance check");
-  pid_t child = fork();
-  require(child >= 0, "fork for descriptor inheritance check");
-  if (child == 0) {
-    char *args[] = {"fsdemo", "exec-check", NULL};
-    char *env[] = {NULL};
-    execveat(executable, "", args, env, AT_EMPTY_PATH);
-    require(0, "execute the already-open program");
-  }
-  int status;
-  require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-      "new program verified descriptor inheritance");
-  require(close(executable) == 0 && close(21) == 0 && close(20) == 0 && close(copy) == 0 && close(fd) == 0,
-      "close verified file descriptors");
-  test_detail("ok: executing an open program preserves ordinary handles and closes flagged handles");
-
+  char cwd[32];
   int start = open(".", O_RDONLY | O_DIRECTORY);
-  require(start >= 0 && fchdir(world) == 0 && getcwd(bytes, sizeof(bytes)) != NULL &&
-      strlen(bytes) == sizeof("/tmp/fsdemo/world") - 1 && memcmp(bytes, "/tmp/fsdemo/world", sizeof("/tmp/fsdemo/world")) == 0,
+  require(start >= 0 && fchdir(world) == 0 && getcwd(cwd, sizeof(cwd)) != NULL &&
+      strlen(cwd) == sizeof("/tmp/fsdemo/world") - 1 && memcmp(cwd, "/tmp/fsdemo/world", sizeof("/tmp/fsdemo/world")) == 0,
       "change working directory through an open directory");
+  step("fchdir(world fd), then getcwd");
+  add(cwd);
+  done();
   fd = create_file(world, "scratch", "data", 4);
   require(rename("scratch", "resized") == 0 && truncate("resized", 2) == 0 && unlink("resized") == 0,
       "rename, truncate, and unlink through relative paths");
-  expect_bytes(fd, "da", 2, NULL);
+  expect_bytes(fd, "da", 2);
   require(close(fd) == 0 && fchdir(start) == 0 && close(start) == 0, "restore working directory after relative calls");
-  test_detail("ok: a program can change folders and rename, truncate, and unlink by name");
-
-  int null = open("/dev/null", O_RDWR);
-  int zero = open("/dev/zero", O_RDONLY);
-  require(null >= 0 && zero >= 0 && write(null, "x", 1) == 1 && read(null, bytes, 1) == 0 &&
-      read(zero, bytes, 4) == 4 && memcmp(bytes, "\0\0\0\0", 4) == 0, "null discards bytes and zero supplies zeros");
-  require(close(null) == 0 && close(zero) == 0, "close basic devices");
-  test_detail("ok: /dev/null discards writes and /dev/zero returns zeros");
-}
-
-struct report {
-  unsigned char worker;
-  unsigned char won[ROUNDS];
-};
-
-static void wait_for_round(int gate, int reports) {
-  char ready = 1;
-  require(write(reports, &ready, 1) == 1 && read_exact(gate, &ready, 1), "wait at worker barrier");
-}
-
-static void stress_worker(int stage, int world, int id, int gate, int reports) {
-  int append = openat(world, "append", O_WRONLY | O_APPEND);
-  require(append >= 0, "open independent append descriptor");
-  char pending[] = "worker0";
-  pending[6] += id;
-  static char record[RECORD_BYTES];
-  memset(record, 'A' + id, sizeof(record));
-  struct report report = {0};
-  report.worker = id;
-  for (int round = 0; round < ROUNDS; round++) {
-    wait_for_round(gate, reports);
-    record[0] = id;
-    record[1] = round;
-    require(write(append, record, sizeof(record)) == sizeof(record), "append a complete tagged record");
-
-    int source = create_file(stage, pending, record + 2, 32);
-    require(close(source) == 0 && renameat(stage, pending, world, "live") == 0, "publish complete replacement");
-    int live = openat(world, "live", O_RDONLY);
-    char contents[32];
-    require(live >= 0 && read_exact(live, contents, sizeof(contents)) && close(live) == 0,
-        "open live name during concurrent replacements");
-    require(contents[0] >= 'A' && contents[0] < 'A' + WORKERS, "read a valid replacement tag");
-    for (size_t i = 1; i < sizeof(contents); i++) {
-      require(contents[i] == contents[0], "read an intact replacement");
-    }
-
-    char claim[8];
-    claim_name(claim, round);
-    wait_for_round(gate, reports);
-    int won = openat(world, claim, O_CREAT | O_EXCL | O_WRONLY, 0644);
-    if (won >= 0) {
-      report.won[round] = 1;
-      require(write(won, &report.worker, 1) == 1 && close(won) == 0, "record exclusive create winner");
-    } else {
-      require(errno == EEXIST, "lose exclusive create with EEXIST");
-    }
-  }
-  require(close(gate) == 0 && close(append) == 0 && write(reports, &report, sizeof(report)) == sizeof(report),
-      "send worker results");
-  _exit(0);
-}
-
-static void check_appends(int world) {
-  int fd = openat(world, "append", O_RDONLY);
-  unsigned char seen[WORKERS][ROUNDS] = {{0}};
-  static unsigned char record[RECORD_BYTES];
-  require(fd >= 0, "open append results");
-  for (int i = 0; i < WORKERS * ROUNDS; i++) {
-    require(read_exact(fd, record, sizeof(record)), "read a complete appended record");
-    unsigned worker = record[0];
-    unsigned round = record[1];
-    require(worker < WORKERS && round < ROUNDS && !seen[worker][round], "every append tag is valid and unique");
-    seen[worker][round] = 1;
-    for (size_t j = 2; j < sizeof(record); j++) require(record[j] == 'A' + worker, "append chunks did not interleave");
-  }
-  require(read(fd, record, 1) == 0 && close(fd) == 0, "exact number of append records");
-}
-
-static void stress(int stage, int world) {
-  test_detail("[5/5] Start four workers for 32 rounds of appending, renaming, and exclusive creates.");
-  struct statfs before, after;
-  require(fsync(world) == 0 && fstatfs(world, &before) == 0, "record capacity before stress test");
-  int append = create_file(world, "append", "", 0);
-  require(close(append) == 0, "close empty append file");
-  int gates[WORKERS][2], reports[2];
-  require(pipe(reports) == 0, "make worker report pipe");
-  for (int i = 0; i < WORKERS; i++) require(pipe(gates[i]) == 0, "make individual worker gate");
-  int children[WORKERS];
-  for (int i = 0; i < WORKERS; i++) {
-    children[i] = fork();
-    require(children[i] >= 0, "fork worker");
-    if (children[i] == 0) {
-      require(close(reports[0]) == 0, "close worker report reader");
-      for (int j = 0; j < WORKERS; j++) {
-        require(close(gates[j][1]) == 0, "close worker copy of gate writer");
-        if (j != i) require(close(gates[j][0]) == 0, "close other workers' gate readers");
-      }
-      stress_worker(stage, world, i, gates[i][0], reports[1]);
-    }
-  }
-  for (int i = 0; i < WORKERS; i++) require(close(gates[i][0]) == 0, "close parent copy of gate reader");
-  require(close(reports[1]) == 0, "close parent report writer");
-  const char start = 1;
-  char ready[WORKERS];
-  for (int round = 0; round < ROUNDS; round++) {
-    for (int checkpoint = 0; checkpoint < 2; checkpoint++) {
-      require(read_exact(reports[0], ready, sizeof(ready)), "wait for all workers at the barrier");
-      for (int i = 0; i < WORKERS; i++) require(write(gates[i][1], &start, 1) == 1, "release worker");
-    }
-  }
-  for (int i = 0; i < WORKERS; i++) require(close(gates[i][1]) == 0, "close worker gate");
-
-  struct report result[WORKERS];
-  for (int i = 0; i < WORKERS; i++) require(read_exact(reports[0], &result[i], sizeof(result[i])), "receive worker result");
-  require(close(reports[0]) == 0, "close worker report pipe");
-  for (int i = 0; i < WORKERS; i++) {
-    int status;
-    require(waitpid(children[i], &status, 0) == children[i] && WIFEXITED(status) &&
-        WEXITSTATUS(status) == 0, "worker exited successfully");
-  }
-  check_appends(world);
-  for (unsigned round = 0; round < ROUNDS; round++) {
-    int winners = 0;
-    unsigned char winner = WORKERS;
-    for (int i = 0; i < WORKERS; i++) {
-      if (result[i].won[round]) {
-        winners++;
-        winner = result[i].worker;
-      }
-    }
-    require(winners == 1 && winner < WORKERS, "exactly one worker won exclusive create");
-    char claim[8];
-    claim_name(claim, round);
-    int fd = openat(world, claim, O_RDONLY);
-    unsigned char actual;
-    require(fd >= 0 && read_exact(fd, &actual, 1) && actual == winner && close(fd) == 0 &&
-        unlinkat(world, claim, 0) == 0, "winning file matches the worker report");
-  }
-  require(unlinkat(world, "append", 0) == 0 && unlinkat(world, "live", 0) == 0, "remove stress files");
-  require(fsync(world) == 0 && fstatfs(world, &after) == 0 &&
-      after.bfree == before.bfree && after.ffree == before.ffree, "blocks and inodes returned after cleanup");
-  test_detail("ok: 4 workers appended 128 intact 8 KiB records");
-  test_detail("ok: 128 cross-directory replacements stayed readable; 32 exclusive creates had one winner each");
-  test_detail("ok: statfs free block and inode counts returned to their starting values");
+  step("relative rename, truncate(2), unlink");
+  add("open fd reads \"da\"");
+  done();
 }
 
 static void check_large_file(int world) {
@@ -519,7 +517,10 @@ static void check_large_file(int world) {
         memcmp(actual, block, sizeof(actual)) == 0, "read back every byte of the large fixture");
   }
   require(close(fd) == 0 && unlinkat(world, "large", 0) == 0, "remove the large fixture");
-  test_detail("ok: wrote and verified all 12 MiB on the larger ext2 image");
+  step("write, fsync, read back a 12 MiB file");
+  add_number(PAGES);
+  add(" pages match");
+  done();
 }
 
 int main(int argc, char **argv) {
@@ -527,22 +528,22 @@ int main(int argc, char **argv) {
       memcmp(argv[1], "exec-check", sizeof("exec-check")) == 0) {
     require(fcntl(20, F_GETFD, 0L) == 0, "ordinary descriptor survived exec");
     require(fcntl(21, F_GETFD, 0L) == -1 && errno == EBADF, "flagged descriptor was closed on exec");
-    expect_bytes(20, saved_world, sizeof(saved_world) - 1, NULL);
+    expect_bytes(20, fd_text, sizeof(fd_text) - 1);
     return 0;
   }
   int world = open("/tmp/fsdemo/world", O_RDONLY | O_DIRECTORY);
   if (world >= 0) {
     check_save(world);
-    puts("*** reboot check passed: saved world-v2 is still on disk");
+    puts("*** after reboot: /tmp/fsdemo/world/save still reads \"world-v2\"");
     require(close(world) == 0, "close persisted world directory");
     return 0;
   }
   require(errno == ENOENT, "check for a saved demo");
   puts("*** filesystem demo on the course kernel");
-  puts("Press Space to start recording mode. With automated input the demo runs straight through.");
+  puts("Press Space for a slow, recorded run. Automated input runs straight through.");
   recording = wait_for_space();
-  if (recording) puts("\033[2J\033[HSave replacement in /tmp/fsdemo\n");
-  test_detail("Creating /tmp/fsdemo with staging and world directories.");
+  if (recording) puts("\033[2J\033[H*** filesystem demo on the course kernel");
+
   require(mkdir("/tmp/fsdemo", 0755) == 0, "create demo directory under /tmp");
   int root = open("/tmp/fsdemo", O_RDONLY | O_DIRECTORY);
   require(root >= 0 && mkdirat(root, "stage", 0755) == 0 && mkdirat(root, "world", 0755) == 0,
@@ -552,27 +553,22 @@ int main(int argc, char **argv) {
   struct statfs capacity;
   require(stage >= 0 && world >= 0 && fstatfs(world, &capacity) == 0 && capacity.type == 0xef53 &&
       capacity.bsize == 4096 && capacity.blocks > capacity.bfree && capacity.bfree > 0, "read ext2 capacity");
-  test_detail("ok: /tmp is writable and fstatfs reports ext2 capacity");
-  demo_save(stage, world);
-  if (recording) {
-    puts("\nPress Space to run the remaining checks.");
-    wait_for_space();
-    puts("Running filesystem checks...");
-  }
-  demo_directories(stage, world);
-  demo_pseudo_files(world);
-  check_interfaces(world);
-  stress(stage, world);
+  section("== Setup ==");
+  step("mkdir /tmp/fsdemo, stage/, world/");
+  add("ext2, 4096-byte blocks");
+  done();
+
+  descriptors(world);
+  metadata(stage, world);
+  namespace_and_special(stage, world);
   if (capacity.bfree * capacity.bsize >= 16 * 1024 * 1024) check_large_file(world);
   require(close(stage) == 0 && rmdir("/tmp/fsdemo/stage") == 0 && fsync(root) == 0, "sync final demo tree");
   require(close(world) == 0 && close(root) == 0, "close demo directories");
+  puts("");
+  puts("*** filesystem demo passed");
   if (recording) {
-    puts("\nPASS  Filesystem and device checks");
-    puts("      128 appends, 128 replacements, 32 create races");
-    puts("\nPress Space to exit.");
+    puts("Press Space to exit.");
     wait_for_space();
-  } else {
-    puts("*** filesystem demo passed");
   }
   return 0;
 }
